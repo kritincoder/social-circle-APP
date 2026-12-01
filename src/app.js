@@ -1232,6 +1232,501 @@ app.get('/api/calendar', async (request, response, next) => {
   } catch (error) { next(error); }
 });
 
+
+/* ============================================================
+   GROUP EXPENSE TRACKER
+
+   MONEY RULES, which the rest of this block depends on:
+     - every amount is an integer number of minor units (paise) in a
+       BIGINT. No float ever touches a monetary value.
+     - the shares of an expense always sum to the expense exactly; an
+       equal split distributes the remainder deterministically rather
+       than rounding and hoping.
+     - balances are derived from stored rows on every request. A client
+       never sends a balance and the server never trusts one.
+     - sum(net balances) is always exactly zero, per currency. The
+       tests assert that invariant.
+
+   AUTHORISATION: every route below requires circle membership, checked
+   in SQL. Editing or deleting an expense additionally requires being
+   the person who recorded it or the circle owner.
+   ============================================================ */
+const EXPENSE_CATEGORIES = ['Food','Travel','Tickets','Accommodation','Shopping','Activities','Other'];
+
+// Membership gate. Returns the circle with the caller's role, or null.
+async function circleAccess(circleId, userId) {
+  const id = Number(circleId);
+  if (!Number.isFinite(id)) return null;
+  const row = (await pool.query(
+    `SELECT c.*, (c.owner_id = $2) AS is_owner,
+            EXISTS (SELECT 1 FROM circle_members m WHERE m.circle_id=c.id AND m.user_id=$2) AS is_member
+       FROM circles c WHERE c.id = $1`, [id, userId])).rows[0];
+  if (!row || (!row.is_member && !row.is_owner)) return null;
+  return row;
+}
+
+// "12.50" / 12.5 / 1250 -> 1250 minor units, without going through a float
+// for the fractional part. Returns null for anything that is not a clean
+// positive money value with at most 2 decimal places.
+function toMinor(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) return null;
+  const [whole, frac = ''] = s.split('.');
+  const padded = (frac + '00').slice(0, 2);
+  const minor = BigInt(whole) * 100n + BigInt(padded);
+  if (minor <= 0n) return null;
+  if (minor > 9007199254740991n) return null; // stays inside Number's safe range
+  return Number(minor);
+}
+const fromMinor = m => (Number(m) / 100).toFixed(2);
+
+// Equal split that adds up. 100 paise across 3 people is 34/33/33, not
+// three lots of 33.33. The extra units go to the lowest user ids so the
+// result is stable and reproducible rather than arbitrary.
+function equalShares(amountMinor, userIds) {
+  const ids = [...userIds].map(Number).sort((a, b) => a - b);
+  const n = ids.length;
+  const base = Math.floor(amountMinor / n);
+  let remainder = amountMinor - base * n;
+  return ids.map(id => {
+    const extra = remainder > 0 ? 1 : 0;
+    if (remainder > 0) remainder--;
+    return { userId: id, shareMinor: base + extra };
+  });
+}
+
+// Net position per member, per currency, from stored rows only.
+//   paid  = what they put down
+//   share = what they owed
+//   net   = paid - share, adjusted by recorded settlements
+// net > 0 means the group owes them; net < 0 means they owe the group.
+async function circleBalances(circleId) {
+  const rows = (await pool.query(
+    `WITH paid AS (
+       SELECT paid_by AS user_id, currency, SUM(amount_minor)::bigint AS minor
+         FROM expenses WHERE circle_id = $1 GROUP BY paid_by, currency
+     ), owed AS (
+       SELECT s.user_id, e.currency, SUM(s.share_minor)::bigint AS minor
+         FROM expense_shares s JOIN expenses e ON e.id = s.expense_id
+        WHERE e.circle_id = $1 GROUP BY s.user_id, e.currency
+     ), sent AS (
+       SELECT from_user AS user_id, currency, SUM(amount_minor)::bigint AS minor
+         FROM settlements WHERE circle_id = $1 GROUP BY from_user, currency
+     ), got AS (
+       SELECT to_user AS user_id, currency, SUM(amount_minor)::bigint AS minor
+         FROM settlements WHERE circle_id = $1 GROUP BY to_user, currency
+     ), people AS (
+       SELECT user_id FROM circle_members WHERE circle_id = $1
+       UNION SELECT user_id FROM paid UNION SELECT user_id FROM owed
+       UNION SELECT user_id FROM sent UNION SELECT user_id FROM got
+     ), curs AS (
+       SELECT DISTINCT currency FROM expenses WHERE circle_id = $1
+       UNION SELECT DISTINCT currency FROM settlements WHERE circle_id = $1
+     )
+     SELECT p.user_id, c.currency,
+            COALESCE(pa.minor,0)::bigint AS paid_minor,
+            COALESCE(ow.minor,0)::bigint AS share_minor,
+            COALESCE(se.minor,0)::bigint AS settled_sent_minor,
+            COALESCE(go.minor,0)::bigint AS settled_received_minor,
+            u.username, u.display_name, u.profile_photo_url
+       FROM people p
+       CROSS JOIN curs c
+       JOIN users u ON u.id = p.user_id
+       LEFT JOIN paid pa ON pa.user_id=p.user_id AND pa.currency=c.currency
+       LEFT JOIN owed ow ON ow.user_id=p.user_id AND ow.currency=c.currency
+       LEFT JOIN sent se ON se.user_id=p.user_id AND se.currency=c.currency
+       LEFT JOIN got  go ON go.user_id=p.user_id AND go.currency=c.currency
+      ORDER BY c.currency, u.display_name`, [circleId])).rows;
+  return rows.map(r => {
+    const paid = Number(r.paid_minor), share = Number(r.share_minor);
+    const sent = Number(r.settled_sent_minor), received = Number(r.settled_received_minor);
+    // Paying someone reduces what you owe; receiving increases it back.
+    const net = paid - share + sent - received;
+    return {
+      userId: Number(r.user_id), username: r.username, displayName: r.display_name,
+      photo: r.profile_photo_url, currency: r.currency,
+      paidMinor: paid, shareMinor: share, settledSentMinor: sent, settledReceivedMinor: received,
+      netMinor: net,
+      paid: fromMinor(paid), share: fromMinor(share), net: fromMinor(net)
+    };
+  });
+}
+
+// Who should pay whom, greedily: largest debtor against largest creditor.
+// At most n-1 transfers and, because it works off the same integer nets,
+// it can never produce two contradictory instructions.
+function simplifySettlements(balances) {
+  const out = [];
+  const byCurrency = {};
+  balances.forEach(b => { (byCurrency[b.currency] = byCurrency[b.currency] || []).push(b); });
+  for (const [currency, people] of Object.entries(byCurrency)) {
+    const debtors = people.filter(p => p.netMinor < 0).map(p => ({ ...p, left: -p.netMinor }))
+      .sort((a, b) => b.left - a.left);
+    const creditors = people.filter(p => p.netMinor > 0).map(p => ({ ...p, left: p.netMinor }))
+      .sort((a, b) => b.left - a.left);
+    let i = 0, j = 0, guard = 0;
+    while (i < debtors.length && j < creditors.length && guard++ < 10000) {
+      const amount = Math.min(debtors[i].left, creditors[j].left);
+      if (amount > 0) {
+        out.push({
+          currency,
+          fromUserId: debtors[i].userId, fromName: debtors[i].displayName,
+          toUserId: creditors[j].userId, toName: creditors[j].displayName,
+          amountMinor: amount, amount: fromMinor(amount)
+        });
+      }
+      debtors[i].left -= amount; creditors[j].left -= amount;
+      if (debtors[i].left === 0) i++;
+      if (creditors[j].left === 0) j++;
+    }
+  }
+  return out;
+}
+
+async function audit(client, { expenseId, circleId, actorId, action, snapshot }) {
+  await client.query(
+    `INSERT INTO expense_audit(expense_id,circle_id,actor_id,action,snapshot) VALUES($1,$2,$3,$4,$5)`,
+    [expenseId, circleId, actorId, action, JSON.stringify(snapshot || {})]);
+}
+
+async function expenseWithShares(expenseId) {
+  const e = (await pool.query(
+    `SELECT e.*, u.display_name AS payer_name, u.username AS payer_username,
+            c.display_name AS creator_name, o.title AS outing_title
+       FROM expenses e
+       JOIN users u ON u.id = e.paid_by
+       JOIN users c ON c.id = e.created_by
+       LEFT JOIN outings o ON o.id = e.outing_id
+      WHERE e.id = $1`, [expenseId])).rows[0];
+  if (!e) return null;
+  const shares = (await pool.query(
+    `SELECT s.user_id, s.share_minor, u.display_name, u.username
+       FROM expense_shares s JOIN users u ON u.id = s.user_id
+      WHERE s.expense_id = $1 ORDER BY u.display_name`, [expenseId])).rows
+    .map(s => ({ userId: Number(s.user_id), displayName: s.display_name, username: s.username,
+                 shareMinor: Number(s.share_minor), share: fromMinor(s.share_minor) }));
+  return { ...e, amount: fromMinor(e.amount_minor), amountMinor: Number(e.amount_minor), shares };
+}
+
+/* ---------- read ---------- */
+app.get('/api/circles/:circleId/expenses', async (request, response, next) => {
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const rows = (await pool.query(
+      `SELECT e.id, e.title, e.description, e.category, e.currency, e.amount_minor,
+              e.split_method, e.spent_on, e.receipt_url, e.outing_id, e.created_at, e.updated_at,
+              e.paid_by, e.created_by,
+              u.display_name AS payer_name, o.title AS outing_title,
+              (e.created_by = $2 OR $3) AS can_edit,
+              (SELECT COUNT(*) FROM expense_shares s WHERE s.expense_id = e.id)::int AS participant_count
+         FROM expenses e
+         JOIN users u ON u.id = e.paid_by
+         LEFT JOIN outings o ON o.id = e.outing_id
+        WHERE e.circle_id = $1
+        ORDER BY e.spent_on DESC, e.id DESC LIMIT 200`,
+      [circle.id, request.user.id, circle.is_owner === true])).rows
+      .map(r => ({ ...r, amount: fromMinor(r.amount_minor), amountMinor: Number(r.amount_minor) }));
+    const balances = await circleBalances(circle.id);
+    const totals = {};
+    rows.forEach(r => { totals[r.currency] = (totals[r.currency] || 0) + Number(r.amount_minor); });
+    const settlements = (await pool.query(
+      `SELECT s.*, f.display_name AS from_name, t.display_name AS to_name, r.display_name AS recorded_by_name
+         FROM settlements s
+         JOIN users f ON f.id = s.from_user
+         JOIN users t ON t.id = s.to_user
+         JOIN users r ON r.id = s.recorded_by
+        WHERE s.circle_id = $1 ORDER BY s.settled_on DESC, s.id DESC LIMIT 100`, [circle.id])).rows
+      .map(s => ({ ...s, amount: fromMinor(s.amount_minor), amountMinor: Number(s.amount_minor) }));
+    const members = (await pool.query(
+      `SELECT u.id, u.username, u.display_name, u.profile_photo_url
+         FROM circle_members m JOIN users u ON u.id = m.user_id
+        WHERE m.circle_id = $1 ORDER BY u.display_name`, [circle.id])).rows;
+    return ok(response, {
+      circle: { id: Number(circle.id), name: circle.name, isOwner: circle.is_owner === true },
+      expenses: rows,
+      members,
+      balances,
+      owes: simplifySettlements(balances),
+      settlements,
+      totals: Object.entries(totals).map(([currency, minor]) => ({ currency, minor, amount: fromMinor(minor) })),
+      expenseCount: rows.length,
+      categories: EXPENSE_CATEGORIES
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/expenses/:expenseId', async (request, response, next) => {
+  try {
+    const e = await expenseWithShares(Number(request.params.expenseId));
+    if (!e) return fail(response, 404, 'That expense no longer exists.');
+    const circle = await circleAccess(e.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That expense no longer exists.');
+    return ok(response, { expense: e, canEdit: Number(e.created_by) === Number(request.user.id) || circle.is_owner === true });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/circles/:circleId/expense-audit', async (request, response, next) => {
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const rows = (await pool.query(
+      `SELECT a.*, u.display_name AS actor_name FROM expense_audit a
+         JOIN users u ON u.id = a.actor_id
+        WHERE a.circle_id = $1 ORDER BY a.created_at DESC LIMIT 100`, [circle.id])).rows;
+    return ok(response, { entries: rows });
+  } catch (error) { next(error); }
+});
+
+/* ---------- validate a submitted expense ---------- */
+// Shared by create and update so both paths enforce exactly the same rules.
+async function buildExpensePayload(client, circle, body, userId) {
+  const title = input(body.title).slice(0, 200);
+  if (!title) return { error: 'Give the expense a title.' };
+  const amountMinor = toMinor(body.amount);
+  if (amountMinor === null) {
+    return { error: 'Enter a positive amount with at most two decimal places.' };
+  }
+  const category = EXPENSE_CATEGORIES.includes(input(body.category)) ? input(body.category) : 'Other';
+  const currency = (input(body.currency) || 'INR').toUpperCase().slice(0, 3);
+  if (!/^[A-Z]{3}$/.test(currency)) return { error: 'Currency must be a three-letter code such as INR.' };
+
+  // Everyone involved must belong to the circle, or an expense could be used
+  // to attach a debt to a stranger.
+  const memberRows = (await client.query('SELECT user_id FROM circle_members WHERE circle_id=$1', [circle.id])).rows;
+  const memberIds = new Set(memberRows.map(r => Number(r.user_id)));
+  memberIds.add(Number(circle.owner_id));
+
+  const paidBy = body.paidBy === undefined || body.paidBy === null || body.paidBy === ''
+    ? Number(userId) : Number(body.paidBy);
+  if (!memberIds.has(paidBy)) return { error: 'The person who paid has to be a member of this circle.' };
+
+  let participantIds = Array.isArray(body.participantIds) && body.participantIds.length
+    ? [...new Set(body.participantIds.map(Number).filter(Number.isFinite))]
+    : [...memberIds];
+  if (!participantIds.length) return { error: 'Pick at least one person to split this between.' };
+  for (const id of participantIds) {
+    if (!memberIds.has(id)) return { error: 'Everyone sharing an expense has to be a member of this circle.' };
+  }
+
+  const splitMethod = input(body.splitMethod) === 'custom' ? 'custom' : 'equal';
+  let shares;
+  if (splitMethod === 'equal') {
+    shares = equalShares(amountMinor, participantIds);
+  } else {
+    // Custom shares must add up to the total exactly. No silent rounding:
+    // if it is out by one paisa the request is rejected and says by how much.
+    const raw = body.shares && typeof body.shares === 'object' ? body.shares : null;
+    if (!raw) return { error: 'A custom split needs a share for each participant.' };
+    shares = [];
+    let sum = 0;
+    for (const id of participantIds) {
+      const v = raw[String(id)] ?? raw[id];
+      if (v === undefined || v === null || v === '') return { error: 'Enter a share for every participant.' };
+      // A share of exactly zero is allowed; toMinor rejects zero, so handle it here.
+      const s = String(v).trim();
+      if (!/^\d+(\.\d{1,2})?$/.test(s)) return { error: 'Shares must be amounts with at most two decimal places.' };
+      const [whole, frac = ''] = s.split('.');
+      const minor = Number(BigInt(whole) * 100n + BigInt((frac + '00').slice(0, 2)));
+      shares.push({ userId: id, shareMinor: minor });
+      sum += minor;
+    }
+    if (sum !== amountMinor) {
+      const diff = sum - amountMinor;
+      return { error: `The shares add up to ${fromMinor(sum)} but the expense is ${fromMinor(amountMinor)} — ${diff > 0 ? 'over' : 'under'} by ${fromMinor(Math.abs(diff))}.` };
+    }
+  }
+
+  let spentOn = new Date();
+  if (body.spentOn) {
+    spentOn = new Date(body.spentOn);
+    if (Number.isNaN(spentOn.getTime())) return { error: 'That date is not valid.' };
+  }
+  let outingId = null;
+  if (body.outingId) {
+    outingId = Number(body.outingId);
+    const o = (await client.query('SELECT 1 FROM outings WHERE id=$1 AND circle_id=$2', [outingId, circle.id])).rows[0];
+    if (!o) return { error: 'That outing does not belong to this circle.' };
+  }
+  return {
+    title, amountMinor, category, currency, paidBy, participantIds, splitMethod, shares,
+    description: input(body.description).slice(0, 2000),
+    spentOn: spentOn.toISOString().slice(0, 10),
+    outingId
+  };
+}
+
+/* ---------- create ---------- */
+app.post('/api/circles/:circleId/expenses', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const p = await buildExpensePayload(client, circle, request.body, request.user.id);
+    if (p.error) return fail(response, 400, p.error);
+    await client.query('BEGIN');
+    const e = (await client.query(
+      `INSERT INTO expenses(circle_id,outing_id,created_by,paid_by,title,description,category,currency,
+                            amount_minor,split_method,spent_on)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [circle.id, p.outingId, request.user.id, p.paidBy, p.title, p.description, p.category,
+       p.currency, p.amountMinor, p.splitMethod, p.spentOn])).rows[0];
+    for (const s of p.shares) {
+      await client.query('INSERT INTO expense_shares(expense_id,user_id,share_minor) VALUES($1,$2,$3)',
+        [e.id, s.userId, s.shareMinor]);
+    }
+    await audit(client, { expenseId: e.id, circleId: circle.id, actorId: request.user.id,
+      action: 'created', snapshot: { title: p.title, amountMinor: p.amountMinor, currency: p.currency,
+        paidBy: p.paidBy, splitMethod: p.splitMethod, shares: p.shares } });
+    await client.query('COMMIT');
+    return ok(response, { expense: await expenseWithShares(e.id) });
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+/* ---------- update ---------- */
+app.patch('/api/expenses/:expenseId', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const existing = (await pool.query('SELECT * FROM expenses WHERE id=$1', [Number(request.params.expenseId)])).rows[0];
+    if (!existing) return fail(response, 404, 'That expense no longer exists.');
+    const circle = await circleAccess(existing.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That expense no longer exists.');
+    if (Number(existing.created_by) !== Number(request.user.id) && circle.is_owner !== true) {
+      return fail(response, 403, 'Only the person who recorded an expense, or the circle owner, can change it.');
+    }
+    // Merge so a partial update keeps the fields it did not mention.
+    const merged = {
+      title: request.body.title !== undefined ? request.body.title : existing.title,
+      amount: request.body.amount !== undefined ? request.body.amount : fromMinor(existing.amount_minor),
+      category: request.body.category !== undefined ? request.body.category : existing.category,
+      currency: request.body.currency !== undefined ? request.body.currency : existing.currency,
+      description: request.body.description !== undefined ? request.body.description : existing.description,
+      paidBy: request.body.paidBy !== undefined ? request.body.paidBy : existing.paid_by,
+      spentOn: request.body.spentOn !== undefined ? request.body.spentOn : existing.spent_on,
+      outingId: request.body.outingId !== undefined ? request.body.outingId : existing.outing_id,
+      splitMethod: request.body.splitMethod !== undefined ? request.body.splitMethod : existing.split_method,
+      participantIds: request.body.participantIds,
+      shares: request.body.shares
+    };
+    if (merged.participantIds === undefined) {
+      merged.participantIds = (await client.query('SELECT user_id FROM expense_shares WHERE expense_id=$1',
+        [existing.id])).rows.map(r => Number(r.user_id));
+    }
+    // Changing the amount while keeping the old custom shares would leave the
+    // shares not adding up, so fall back to an equal split unless new shares came too.
+    if (merged.splitMethod === 'custom' && !request.body.shares) {
+      const old = (await client.query('SELECT user_id, share_minor FROM expense_shares WHERE expense_id=$1', [existing.id])).rows;
+      const sum = old.reduce((a, r) => a + Number(r.share_minor), 0);
+      if (sum !== toMinor(merged.amount)) {
+        merged.splitMethod = 'equal';
+      } else {
+        merged.shares = Object.fromEntries(old.map(r => [String(r.user_id), fromMinor(r.share_minor)]));
+      }
+    }
+    const p = await buildExpensePayload(client, circle, merged, request.user.id);
+    if (p.error) return fail(response, 400, p.error);
+    await client.query('BEGIN');
+    await client.query(
+      `UPDATE expenses SET title=$1, description=$2, category=$3, currency=$4, amount_minor=$5,
+              paid_by=$6, split_method=$7, spent_on=$8, outing_id=$9, updated_at=NOW()
+        WHERE id=$10`,
+      [p.title, p.description, p.category, p.currency, p.amountMinor, p.paidBy, p.splitMethod,
+       p.spentOn, p.outingId, existing.id]);
+    // Replace the shares wholesale, so balances always recompute from scratch
+    // rather than being patched incrementally.
+    await client.query('DELETE FROM expense_shares WHERE expense_id=$1', [existing.id]);
+    for (const s of p.shares) {
+      await client.query('INSERT INTO expense_shares(expense_id,user_id,share_minor) VALUES($1,$2,$3)',
+        [existing.id, s.userId, s.shareMinor]);
+    }
+    await audit(client, { expenseId: existing.id, circleId: circle.id, actorId: request.user.id,
+      action: 'updated', snapshot: { before: { title: existing.title, amountMinor: Number(existing.amount_minor) },
+        after: { title: p.title, amountMinor: p.amountMinor, splitMethod: p.splitMethod, shares: p.shares } } });
+    await client.query('COMMIT');
+    return ok(response, { expense: await expenseWithShares(existing.id) });
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+/* ---------- delete ---------- */
+app.delete('/api/expenses/:expenseId', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const existing = (await pool.query('SELECT * FROM expenses WHERE id=$1', [Number(request.params.expenseId)])).rows[0];
+    if (!existing) return fail(response, 404, 'That expense no longer exists.');
+    const circle = await circleAccess(existing.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That expense no longer exists.');
+    if (Number(existing.created_by) !== Number(request.user.id) && circle.is_owner !== true) {
+      return fail(response, 403, 'Only the person who recorded an expense, or the circle owner, can delete it.');
+    }
+    const shares = (await client.query('SELECT user_id, share_minor FROM expense_shares WHERE expense_id=$1', [existing.id])).rows;
+    await client.query('BEGIN');
+    // The audit row is written before the delete and has no FK to expenses,
+    // so the record of what was removed outlives the row itself.
+    await audit(client, { expenseId: existing.id, circleId: circle.id, actorId: request.user.id,
+      action: 'deleted', snapshot: { title: existing.title, amountMinor: Number(existing.amount_minor),
+        currency: existing.currency, paidBy: Number(existing.paid_by),
+        shares: shares.map(s => ({ userId: Number(s.user_id), shareMinor: Number(s.share_minor) })) } });
+    await client.query('DELETE FROM expenses WHERE id=$1', [existing.id]);
+    await client.query('COMMIT');
+    return ok(response);
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+/* ---------- settlements ---------- */
+// Bookkeeping only. Nothing here moves money, and the response says so.
+app.post('/api/circles/:circleId/settlements', async (request, response, next) => {
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const amountMinor = toMinor(request.body.amount);
+    if (amountMinor === null) return fail(response, 400, 'Enter a positive amount with at most two decimal places.');
+    const fromUser = Number(request.body.fromUserId);
+    const toUser = Number(request.body.toUserId);
+    if (!Number.isFinite(fromUser) || !Number.isFinite(toUser)) return fail(response, 400, 'Say who paid and who received.');
+    if (fromUser === toUser) return fail(response, 400, 'A settlement needs two different people.');
+    const memberRows = (await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1', [circle.id])).rows;
+    const memberIds = new Set(memberRows.map(r => Number(r.user_id)));
+    memberIds.add(Number(circle.owner_id));
+    if (!memberIds.has(fromUser) || !memberIds.has(toUser)) {
+      return fail(response, 400, 'Both people have to be members of this circle.');
+    }
+    const currency = (input(request.body.currency) || 'INR').toUpperCase().slice(0, 3);
+    if (!/^[A-Z]{3}$/.test(currency)) return fail(response, 400, 'Currency must be a three-letter code.');
+    let settledOn = new Date();
+    if (request.body.settledOn) {
+      settledOn = new Date(request.body.settledOn);
+      if (Number.isNaN(settledOn.getTime())) return fail(response, 400, 'That date is not valid.');
+    }
+    const row = (await pool.query(
+      `INSERT INTO settlements(circle_id,from_user,to_user,currency,amount_minor,note,recorded_by,settled_on)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [circle.id, fromUser, toUser, currency, amountMinor, input(request.body.note).slice(0, 500),
+       request.user.id, settledOn.toISOString().slice(0, 10)])).rows[0];
+    return ok(response, {
+      settlement: { ...row, amount: fromMinor(row.amount_minor) },
+      note: 'Recorded for tracking only. Social Circle does not move money.'
+    });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/settlements/:settlementId', async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM settlements WHERE id=$1', [Number(request.params.settlementId)])).rows[0];
+    if (!row) return fail(response, 404, 'That settlement no longer exists.');
+    const circle = await circleAccess(row.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That settlement no longer exists.');
+    if (Number(row.recorded_by) !== Number(request.user.id) && circle.is_owner !== true) {
+      return fail(response, 403, 'Only the person who recorded a settlement, or the circle owner, can remove it.');
+    }
+    await pool.query('DELETE FROM settlements WHERE id=$1', [row.id]);
+    return ok(response);
+  } catch (error) { next(error); }
+});
+
 app.get('/react', (_request, response) => response.sendFile(path.join(clientDist, 'index.html')));
 app.get('*', (_request, response) => response.sendFile(path.join(root, 'socialcircle.html')));
 
