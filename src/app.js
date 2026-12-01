@@ -326,8 +326,31 @@ app.post('/api/posts', async (request, response, next) => { try { const content 
 app.post('/api/places/:placeId/rating', async (request, response, next) => { try { const rating = Number(request.body.rating); if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(response, 400, 'Rating must be an integer from 1 to 5.'); const row = (await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW() RETURNING *', [request.params.placeId, request.user.id, rating, input(request.body.review)])).rows[0]; return ok(response, { rating: row }); } catch (error) { next(error); } });
 app.post('/api/invite', async (request, response, next) => { try { const code = crypto.randomBytes(5).toString('hex'); await pool.query('INSERT INTO invites(code,user_id) VALUES($1,$2)', [code, request.user.id]); return ok(response, { code }, 201); } catch (error) { next(error); } });
 app.post('/api/reactions', async (request, response, next) => { try { const itemType = input(request.body.itemType); const itemId = input(request.body.itemId); const reaction = input(request.body.reaction); if (!['place', 'news', 'event'].includes(itemType) || !itemId || !['like', 'dislike'].includes(reaction)) return fail(response, 400, 'Invalid reaction.'); await pool.query('INSERT INTO content_reactions(user_id,item_type,item_id,reaction) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,item_type,item_id) DO UPDATE SET reaction=EXCLUDED.reaction', [request.user.id, itemType, itemId, reaction]); return ok(response); } catch (error) { next(error); } });
-app.post('/api/circles', async (request, response, next) => { const client=await pool.connect(); try { const name=input(request.body.name); const memberIds=[...new Set((request.body.memberIds || []).map(Number).filter(id=>id && id!==request.user.id))]; if (!name) return fail(response,400,'Circle name is required.'); if (memberIds.length<2) return fail(response,400,'Select at least two accepted friends.'); for (const memberId of memberIds) if (!(await hasConnection(request.user.id,memberId))) return fail(response,403,'All group members must be accepted friends.'); await client.query('BEGIN'); const circle=(await client.query('INSERT INTO circles(owner_id,name) VALUES($1,$2) RETURNING *',[request.user.id,name])).rows[0]; await client.query("INSERT INTO circle_members(circle_id,user_id,role) VALUES($1,$2,'owner')",[circle.id,request.user.id]); for (const memberId of memberIds) await client.query("INSERT INTO circle_members(circle_id,user_id,role) VALUES($1,$2,'member')",[circle.id,memberId]); await client.query('COMMIT'); const memberRows=(await pool.query(`SELECT ${userQueryFields()} FROM users WHERE id = ANY($1::bigint[])`,[[request.user.id,...memberIds]])).rows.map(publicUser); const payload={circle,members:memberRows,memberIds:[request.user.id,...memberIds]}; memberIds.forEach(memberId=>notifyUser(memberId,'circle:new',payload)); return ok(response,payload,201); } catch(error) { await client.query('ROLLBACK'); next(error); } finally { client.release(); } });
+app.post('/api/circles', async (request, response, next) => { const client=await pool.connect(); try { const name=input(request.body.name); const memberIds=[...new Set((request.body.memberIds || []).map(Number).filter(id=>id && id!==request.user.id))]; if (!name) return fail(response,400,'Circle name is required.'); if (memberIds.length<2) return fail(response,400,'Select at least two accepted friends.'); for (const memberId of memberIds) if (!(await hasConnection(request.user.id,memberId))) return fail(response,403,'All group members must be accepted friends.'); await client.query('BEGIN'); const expensesEnabled = request.body.expensesEnabled === undefined ? true : !!request.body.expensesEnabled;
+ const circle=(await client.query('INSERT INTO circles(owner_id,name,expenses_enabled) VALUES($1,$2,$3) RETURNING *',[request.user.id,name,expensesEnabled])).rows[0]; await client.query("INSERT INTO circle_members(circle_id,user_id,role) VALUES($1,$2,'owner')",[circle.id,request.user.id]); for (const memberId of memberIds) await client.query("INSERT INTO circle_members(circle_id,user_id,role) VALUES($1,$2,'member')",[circle.id,memberId]); await client.query('COMMIT'); const memberRows=(await pool.query(`SELECT ${userQueryFields()} FROM users WHERE id = ANY($1::bigint[])`,[[request.user.id,...memberIds]])).rows.map(publicUser); const payload={circle,members:memberRows,memberIds:[request.user.id,...memberIds]}; memberIds.forEach(memberId=>notifyUser(memberId,'circle:new',payload)); return ok(response,payload,201); } catch(error) { await client.query('ROLLBACK'); next(error); } finally { client.release(); } });
 app.get('/api/circles', async (request, response, next) => { try { const circles=(await pool.query(`SELECT c.*,COUNT(cm.user_id)::int AS member_count,MAX(m.created_at) AS last_message_at FROM circles c JOIN circle_members cm ON cm.circle_id=c.id LEFT JOIN messages m ON m.circle_id=c.id WHERE c.id IN (SELECT circle_id FROM circle_members WHERE user_id=$1) GROUP BY c.id ORDER BY c.created_at DESC`,[request.user.id])).rows; return ok(response,{circles}); } catch(error) { next(error); } });
+/* Group expenses are reached from the group conversation now, so whether a
+   group tracks them is a property of the group. Only the owner changes it, and
+   turning it off hides the board without deleting a single expense row - the
+   data is still there if it is turned back on. */
+app.patch('/api/circles/:circleId', requireUser, async (request, response, next) => {
+  try {
+    const circle = (await pool.query('SELECT * FROM circles WHERE id=$1', [request.params.circleId])).rows[0];
+    if (!circle) return fail(response, 404, 'That group does not exist.');
+    if (Number(circle.owner_id) !== Number(request.user.id))
+      return fail(response, 403, 'Only the group owner can change this.');
+    const enabled = request.body.expensesEnabled === undefined ? circle.expenses_enabled : !!request.body.expensesEnabled;
+    const name = request.body.name === undefined ? circle.name : input(request.body.name).slice(0, 120);
+    if (!name) return fail(response, 400, 'A group name is required.');
+    const row = (await pool.query(
+      'UPDATE circles SET name=$1, expenses_enabled=$2 WHERE id=$3 RETURNING *',
+      [name, enabled, request.params.circleId])).rows[0];
+    const members = (await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1 AND user_id<>$2',
+      [request.params.circleId, request.user.id])).rows;
+    members.forEach(m => notifyUser(m.user_id, 'circle:updated', { circle: row }));
+    return ok(response, { circle: row });
+  } catch (error) { next(error); }
+});
 app.post('/api/circles/:circleId/messages', async (request, response, next) => { try { const content = input(request.body.content); const member = await pool.query('SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2', [request.params.circleId, request.user.id]); if (!member.rowCount) return fail(response, 403, 'You are not a member of this circle.'); if (!content) return fail(response, 400, 'Message is required.'); const message = (await pool.query('INSERT INTO messages(circle_id,sender_id,content) VALUES($1,$2,$3) RETURNING *', [request.params.circleId, request.user.id, content])).rows[0]; const members=(await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1 AND user_id<>$2',[request.params.circleId,request.user.id])).rows; members.forEach(memberRow=>notifyUser(memberRow.user_id,'message:new',{message,circleId:Number(request.params.circleId)})); return ok(response, { message }, 201); } catch (error) { next(error); } });
 app.get('/api/circles/:circleId/messages', async (request, response, next) => { try { const messages = (await pool.query('SELECT m.*,u.display_name FROM messages m JOIN users u ON u.id=m.sender_id JOIN circle_members cm ON cm.circle_id=m.circle_id WHERE m.circle_id=$1 AND cm.user_id=$2 ORDER BY m.created_at ASC LIMIT 200', [request.params.circleId, request.user.id])).rows; return ok(response, { messages }); } catch (error) { next(error); } });
 app.post('/api/circles/:circleId/calls', async (request, response, next) => { try { const roomCode = crypto.randomBytes(8).toString('hex'); const call = (await pool.query("INSERT INTO group_calls(circle_id,started_by,room_code) SELECT $1,$2,$3 WHERE EXISTS (SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2) RETURNING *", [request.params.circleId, request.user.id, roomCode])).rows[0]; if (!call) return fail(response, 403, 'You are not a member of this circle.'); const circle=(await pool.query('SELECT * FROM circles WHERE id=$1',[request.params.circleId])).rows[0]; const memberRows=(await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1',[request.params.circleId])).rows; const memberIds=memberRows.map(r=>Number(r.user_id)); const callType=request.body.callType==='video'?'video':'audio'; const payload={call,callType,circle,memberIds,startedBy:publicUser(request.user)}; memberIds.filter(id=>id!==Number(request.user.id)).forEach(id=>notifyUser(id,'call:group-incoming',payload)); return ok(response, payload, 201); } catch (error) { next(error); } });
@@ -443,8 +466,10 @@ app.get('/api/conversations', async (request, response, next) => {
       ) uc ON TRUE
       ORDER BY lm.created_at DESC NULLS LAST, u.display_name`, [me])).rows;
     const groups = (await pool.query(`
-      SELECT c.id AS peer_id, c.name, c.owner_id,
+      SELECT c.id AS peer_id, c.name, c.owner_id, c.expenses_enabled,
+             (c.owner_id = $1) AS is_owner,
              (SELECT COUNT(*)::int FROM circle_members WHERE circle_id=c.id) AS member_count,
+             (SELECT COUNT(*)::int FROM expenses e WHERE e.circle_id=c.id) AS expense_count,
              lm.content AS last_content, lm.created_at AS last_at, lm.sender_id AS last_sender_id, lm.display_name AS last_sender_name,
              COALESCE(uc.cnt,0)::int AS unread
       FROM circles c
@@ -1565,7 +1590,8 @@ app.get('/api/circles/:circleId/expenses', async (request, response, next) => {
          FROM circle_members m JOIN users u ON u.id = m.user_id
         WHERE m.circle_id = $1 ORDER BY u.display_name`, [circle.id])).rows;
     return ok(response, {
-      circle: { id: Number(circle.id), name: circle.name, isOwner: circle.is_owner === true },
+      circle: { id: Number(circle.id), name: circle.name, isOwner: circle.is_owner === true,
+                expensesEnabled: circle.expenses_enabled !== false },
       expenses: rows,
       members,
       balances,
@@ -2047,223 +2073,208 @@ app.get('/api/wrapped', requireUser, async (request, response, next) => {
 
 
 /* ============================================================
-   SURPRISE ME
+   SURPRISE ME  — partner restaurants
 
-   One recommendation at a time, assembled from rows that
-   already exist:
-     - places    seeded Delhi-NCR locations plus anything a
-                 member has rated, with the caller's circle's
-                 own ratings attached
-     - events    real upcoming events posted by real members
-     - outings   plans the caller's own circles are making
-     - shortlist something the caller saved and never acted on
+   This is the discovery end-point that runs when a member has
+   worked through the swipe deck. It suggests ONE onboarded
+   partner restaurant at a time, and nothing else: partners are
+   the only thing it draws from, which is a deliberate product
+   decision and is stated on the card so a member is never left
+   to assume a suggestion is neutral.
 
-   Three rules this endpoint follows, because the alternative is
-   the kind of invention that makes a discovery feature
-   worthless:
+   The rules it follows:
 
-   1. Nothing is generated. A candidate is a row or it does not
-      appear. There are no synthesised venues, no invented
-      ratings, no made-up opening hours, and no "popular with
-      people like you" claims that nothing supports.
-   2. The reason is derived, and it is shown. Every suggestion
-      carries `why`, built from the same values that scored it,
-      so the user can see exactly what it is based on - and when
-      the only reason is "this is in your district and you have
-      not seen it", it says that instead of dressing it up.
-   3. Ratings are labelled by who gave them. A rating from the
-      caller's circle is described as such; an app-wide average
-      is described as such; a place with no ratings says so.
+   1. Nothing is generated. A suggestion is a row in
+      partner_venues that an admin created, or there is no
+      suggestion. There are no invented restaurants, no ratings,
+      no opening hours and no "popular near you" claims.
+   2. Every suggestion is labelled as a partner, in the payload,
+      so the client cannot present it as an ordinary result.
+   3. Running out is a real answer. When a member has seen every
+      active partner in their district, the response says so and
+      offers to start over, rather than looping or padding.
+   4. Only ratings a member actually wrote are ever attached. A
+      partner with none says it has none.
 
-   Coordinates come from the stored row and are used to build a
-   map link. No geocoding service is called, so a place without
-   coordinates simply has no map action rather than a wrong pin.
+   Coordinates come from the stored row, so a partner without
+   them simply gets no map link rather than a wrong pin.
    ============================================================ */
-
-function surpriseWhen(startsAt) {
-  const when = new Date(startsAt);
-  if (Number.isNaN(when.getTime())) return null;
-  const days = Math.round((when - new Date()) / 86400000);
-  if (days <= 0) return 'today';
-  if (days === 1) return 'tomorrow';
-  if (days <= 7) return `in ${days} days`;
-  return when.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-}
-
 app.get('/api/surprise', requireUser, async (request, response, next) => {
   try {
     const me = request.user.id;
     const district = input(request.query.district) || request.user.district || '';
-    const exclude = String(request.query.exclude || '')
-      .split(',').map(v => v.trim()).filter(Boolean).slice(0, 40);
 
-    const [places, events, outings, saved, districtRows] = await Promise.all([
-      pool.query(
-        `SELECT pl.id, pl.name, pl.address, pl.district, pl.category, pl.latitude, pl.longitude,
-                (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1)::int AS circle_reviews,
-                (SELECT ROUND(AVG(r.rating)::numeric,1) FROM place_ratings r WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1) AS circle_rating,
-                (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id=pl.id)::int AS total_reviews,
-                (SELECT ROUND(AVG(r.rating)::numeric,1) FROM place_ratings r WHERE r.place_id=pl.id) AS overall_rating,
-                (SELECT u.display_name FROM place_ratings r JOIN users u ON u.id=r.user_id
-                  WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1
-                  ORDER BY r.rating DESC, r.created_at DESC LIMIT 1) AS circle_voice,
-                (SELECT r.review FROM place_ratings r
-                  WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1
-                    AND length(btrim(r.review))>0
-                  ORDER BY r.rating DESC, r.created_at DESC LIMIT 1) AS circle_quote
-           FROM places pl
-          WHERE ($2='' OR pl.district=$2)
-            AND NOT EXISTS (SELECT 1 FROM place_ratings r WHERE r.place_id=pl.id AND r.user_id=$1)
-          LIMIT 120`, [me, district]),
-      pool.query(
-        `SELECT e.id, e.title, e.description, e.category, e.district, e.venue,
-                e.starts_at, e.latitude, e.longitude, u.display_name AS author_name,
-                (SELECT COUNT(*) FROM event_interest i WHERE i.event_id=e.id
-                   AND i.user_id IN ${CIRCLE_SQL} AND i.user_id<>$1)::int AS circle_interest
-           FROM events e JOIN users u ON u.id=e.created_by
-          WHERE COALESCE(e.ends_at, e.starts_at) >= NOW()
-            AND ($2='' OR e.district=$2)
-            AND NOT EXISTS (SELECT 1 FROM event_interest i WHERE i.event_id=e.id AND i.user_id=$1)
-          ORDER BY e.starts_at ASC LIMIT 60`, [me, district]),
-      pool.query(
-        `SELECT o.id, o.title, o.description, o.proposed_date, o.district, c.name AS circle_name,
-                (SELECT COUNT(*) FROM outing_participants p WHERE p.outing_id=o.id AND p.rsvp='yes')::int AS yes_count
-           FROM outings o
-           JOIN circles c ON c.id=o.circle_id
-          WHERE o.circle_id IN (SELECT circle_id FROM circle_members WHERE user_id=$1)
-            AND o.status <> 'cancelled'
-            AND (o.proposed_date IS NULL OR o.proposed_date >= CURRENT_DATE)
-            AND NOT EXISTS (SELECT 1 FROM outing_participants p WHERE p.outing_id=o.id AND p.user_id=$1 AND p.rsvp='yes')
-          ORDER BY o.proposed_date NULLS LAST LIMIT 30`, [me]),
-      pool.query(
-        `SELECT c.item_id, c.item_type, pl.name, pl.address, pl.district, pl.category, pl.latitude, pl.longitude
-           FROM content_reactions c
-           LEFT JOIN places pl ON pl.id = c.item_id AND c.item_type='place'
-          WHERE c.user_id=$1 AND c.reaction='like' AND c.item_type='place'
-          ORDER BY c.created_at DESC LIMIT 30`, [me]),
-      pool.query(`SELECT DISTINCT district FROM places WHERE district IS NOT NULL AND district <> '' ORDER BY district`)
-    ]);
+    const districts = (await pool.query(
+      `SELECT DISTINCT district FROM partner_venues WHERE is_active AND district <> '' ORDER BY district`
+    )).rows.map(r => r.district);
 
-    const candidates = [];
+    // Everything active in scope, and how much of it this member has seen.
+    const scope = (await pool.query(
+      `SELECT p.*, (s.user_id IS NOT NULL) AS seen
+         FROM partner_venues p
+         LEFT JOIN partner_seen s ON s.venue_id = p.id AND s.user_id = $1
+        WHERE p.is_active AND ($2 = '' OR p.district = $2)`,
+      [me, district]
+    )).rows;
 
-    // An event your circle is already interested in is the strongest signal the
-    // app genuinely has, so it scores highest - but only because that interest
-    // is a real count of real rows.
-    events.rows.forEach(row => {
-      const when = surpriseWhen(row.starts_at);
-      const reasons = [];
-      if (row.circle_interest > 0) reasons.push(`${row.circle_interest} ${row.circle_interest === 1 ? 'person' : 'people'} in your circle marked interest`);
-      if (when) reasons.push(`it is ${when}`);
-      reasons.push(`posted by ${row.author_name}`);
-      candidates.push({
-        kind: 'event', key: 'event:' + row.id, id: String(row.id),
-        title: row.title, subtitle: [row.venue, row.district].filter(Boolean).join(' · '),
-        body: row.description || '',
-        facts: [row.category, when ? 'Starts ' + when : null, row.district].filter(Boolean),
-        why: reasons, score: 60 + Math.min(row.circle_interest, 5) * 8,
-        lat: row.latitude, lng: row.longitude,
-        startsAt: row.starts_at,
-        source: `A real event posted inside Social Circle by ${row.author_name}.`
-      });
-    });
+    const unseen = scope.filter(row => !row.seen);
 
-    outings.rows.forEach(row => {
-      candidates.push({
-        kind: 'outing', key: 'outing:' + row.id, id: String(row.id),
-        title: row.title, subtitle: row.circle_name + (row.district ? ' · ' + row.district : ''),
-        body: row.description || '',
-        facts: [row.proposed_date ? 'Proposed for ' + new Date(row.proposed_date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : 'No date set',
-                `${row.yes_count} said yes`].filter(Boolean),
-        why: [`your circle ${row.circle_name} is planning this`, row.yes_count > 0 ? `${row.yes_count} already said yes` : 'nobody has committed yet, so your vote counts'],
-        score: 55 + Math.min(row.yes_count, 4) * 6,
-        lat: null, lng: null,
-        source: 'A plan one of your own circles created.'
-      });
-    });
-
-    places.rows.forEach(row => {
-      const reasons = [];
-      let score = 20;
-      if (row.circle_reviews > 0) {
-        reasons.push(`${row.circle_reviews} ${row.circle_reviews === 1 ? 'person' : 'people'} in your circle rated it ${row.circle_rating}/5`);
-        score = 50 + Math.min(row.circle_reviews, 5) * 7;
-      } else if (row.total_reviews > 0) {
-        reasons.push(`${row.total_reviews} ${row.total_reviews === 1 ? 'member' : 'members'} rated it ${row.overall_rating}/5 across the app`);
-        score = 32 + Math.min(row.total_reviews, 6) * 3;
-      } else {
-        // The honest version of "we have nothing on this".
-        reasons.push('nobody here has reviewed it yet, so you would be first');
-      }
-      if (row.district) reasons.push(`it is in ${row.district}`);
-      candidates.push({
-        kind: 'place', key: 'place:' + row.id, id: row.id,
-        title: row.name, subtitle: [row.address, row.district].filter(Boolean).join(' · '),
-        body: row.circle_quote || '',
-        quoteBy: row.circle_quote ? row.circle_voice : null,
-        facts: [row.category, row.district,
-                row.circle_reviews > 0 ? `${row.circle_rating}/5 from your circle`
-                  : row.total_reviews > 0 ? `${row.overall_rating}/5 app-wide`
-                  : 'No ratings yet'].filter(Boolean),
-        why: reasons, score,
-        lat: row.latitude, lng: row.longitude,
-        source: row.circle_reviews > 0
-          ? 'Rated by people you are connected to.'
-          : row.total_reviews > 0
-            ? 'Rated by Social Circle members. No external ratings are used.'
-            : 'A real location in the place catalogue. It carries no rating because nobody has written one.'
-      });
-    });
-
-    saved.rows.forEach(row => {
-      if (!row.name) return;
-      candidates.push({
-        kind: 'saved', key: 'saved:' + row.item_id, id: row.item_id,
-        title: row.name, subtitle: [row.address, row.district].filter(Boolean).join(' · '),
-        body: '', facts: [row.category, row.district, 'On your shortlist'].filter(Boolean),
-        why: ['you saved this and have not been back to it'],
-        score: 44, lat: row.latitude, lng: row.longitude,
-        source: 'Something you shortlisted yourself.'
-      });
-    });
-
-    const pool_ = candidates.filter(c => !exclude.includes(c.key));
-    if (!pool_.length) {
-      // The fallback is a real state, not an error: say what ran out and what
-      // would widen it, rather than returning something invented.
+    if (!scope.length) {
       return ok(response, {
-        suggestion: null,
-        district: district || null,
-        districts: districtRows.rows.map(r => r.district),
-        exhausted: candidates.length > 0,
-        reason: candidates.length > 0
-          ? 'You have seen everything we have for this district in this session. Try another district, or come back once there are new events and reviews.'
-          : district
-            ? `Nothing is recorded in ${district} yet - no upcoming events, and no places left that you have not already rated.`
-            : 'There is nothing to suggest yet. Once members post events and review places, suggestions appear here.'
+        suggestion: null, district: district || null, districts,
+        exhausted: false, partnersOnly: true,
+        reason: district
+          ? `No partner restaurants are onboarded in ${district} yet. Suggestions here come only from restaurants we have partnered with, so there is nothing to show until one is added.`
+          : 'No partner restaurants are onboarded yet. Suggestions here come only from restaurants we have partnered with.'
+      });
+    }
+    if (!unseen.length) {
+      return ok(response, {
+        suggestion: null, district: district || null, districts,
+        exhausted: true, partnersOnly: true, total: scope.length,
+        reason: `You have seen all ${scope.length} partner ${scope.length === 1 ? 'restaurant' : 'restaurants'}${district ? ' in ' + district : ''}. Start over, or try another district.`
       });
     }
 
-    // Weighted pick among the strongest handful, so repeated presses give
-    // variety without ever dropping to a candidate the data does not support.
-    pool_.sort((a, b) => b.score - a.score);
-    const top = pool_.slice(0, Math.min(8, pool_.length));
-    const weight = top.reduce((sum, c) => sum + c.score, 0);
-    let roll = Math.random() * weight;
-    let picked = top[top.length - 1];
-    for (const c of top) { roll -= c.score; if (roll <= 0) { picked = c; break; } }
+    const picked = unseen[Math.floor(Math.random() * unseen.length)];
+    await pool.query(
+      `INSERT INTO partner_seen(user_id, venue_id) VALUES($1,$2) ON CONFLICT DO NOTHING`,
+      [me, picked.id]
+    );
+
+    // Ratings, only if real members wrote them against this partner's place row.
+    const rating = (await pool.query(
+      `SELECT ROUND(AVG(r.rating)::numeric,1) AS avg, COUNT(*)::int AS n
+         FROM place_ratings r WHERE r.place_id = $1`, ['partner:' + picked.id])).rows[0] || {};
+
+    const facts = [picked.cuisine, picked.district].filter(Boolean);
+    facts.push(rating.n > 0 ? `${rating.avg}/5 from ${rating.n} ${rating.n === 1 ? 'member' : 'members'}` : 'No member ratings yet');
 
     return ok(response, {
       suggestion: {
-        ...picked,
-        mapUrl: picked.lat != null && picked.lng != null
-          ? `https://www.google.com/maps/search/?api=1&query=${picked.lat},${picked.lng}`
+        kind: 'partner',
+        key: 'partner:' + picked.id,
+        id: String(picked.id),
+        title: picked.name,
+        subtitle: [picked.address, picked.district].filter(Boolean).join(' · '),
+        body: '',
+        facts,
+        // Said plainly, every time. A partner suggestion is not a neutral one.
+        why: ['this is one of our partner restaurants', picked.district ? `it is in ${picked.district}` : null].filter(Boolean),
+        isPartner: true,
+        source: 'A restaurant Social Circle has partnered with. Surprise me suggests partner restaurants only — it is not a ranking of everywhere in the city.',
+        mapUrl: picked.latitude != null && picked.longitude != null
+          ? `https://www.google.com/maps/search/?api=1&query=${picked.latitude},${picked.longitude}`
           : null
       },
       district: district || null,
-      districts: districtRows.rows.map(r => r.district),
-      remaining: pool_.length - 1,
+      districts,
+      partnersOnly: true,
+      remaining: unseen.length - 1,
+      total: scope.length,
       exhausted: false
     });
+  } catch (error) { next(error); }
+});
+
+// Clear this member's "already suggested" list so Surprise me starts over.
+app.delete('/api/surprise/seen', requireUser, async (request, response, next) => {
+  try {
+    await pool.query('DELETE FROM partner_seen WHERE user_id=$1', [request.user.id]);
+    return ok(response, { reset: true });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   PARTNER VENUES — ADMIN ONBOARDING
+
+   The operator onboards restaurants here. There is no partner
+   self-signup and no approval queue by design: a row existing is
+   the approval, and only an admin can create one.
+
+   requireAdmin is checked in every handler below, not just on the
+   screen that calls it. A non-admin who finds these URLs gets 403
+   from the server; hiding the menu item is presentation, not
+   security.
+   ============================================================ */
+async function requireAdmin(request, response, next) {
+  try {
+    request.user = await currentUser(request);
+    if (!request.user) return fail(response, 401, 'Authentication required.');
+    if (!request.user.is_admin) return fail(response, 403, 'This area is for administrators.');
+    next();
+  } catch (error) { next(error); }
+}
+
+function partnerBody(body) {
+  const name = input(body.name).slice(0, 180);
+  const address = input(body.address).slice(0, 500);
+  const district = input(body.district).slice(0, 80);
+  const cuisine = input(body.cuisine).slice(0, 80);
+  const latRaw = body.latitude ?? body.lat;
+  const lngRaw = body.longitude ?? body.lng;
+  const lat = latRaw === '' || latRaw == null ? null : Number(latRaw);
+  const lng = lngRaw === '' || lngRaw == null ? null : Number(lngRaw);
+  return {
+    name, address, district, cuisine,
+    latitude: Number.isFinite(lat) && lat >= -90 && lat <= 90 ? lat : null,
+    longitude: Number.isFinite(lng) && lng >= -180 && lng <= 180 ? lng : null
+  };
+}
+
+// Whether the signed-in user is an admin. The client uses this only to decide
+// whether to show the Admin entry; every admin route checks for itself.
+app.get('/api/admin/me', requireUser, async (request, response) =>
+  ok(response, { isAdmin: !!request.user.is_admin }));
+
+app.get('/api/admin/partners', requireAdmin, async (request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT p.*, u.display_name AS added_by,
+              (SELECT COUNT(*) FROM partner_seen s WHERE s.venue_id = p.id)::int AS times_suggested
+         FROM partner_venues p JOIN users u ON u.id = p.created_by
+        ORDER BY p.is_active DESC, p.name ASC`)).rows;
+    const districts = (await pool.query(
+      `SELECT DISTINCT district FROM places WHERE district IS NOT NULL AND district <> '' ORDER BY district`)).rows.map(r => r.district);
+    return ok(response, { partners: rows, districts });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/admin/partners', requireAdmin, async (request, response, next) => {
+  try {
+    const data = partnerBody(request.body);
+    if (!data.name) return fail(response, 400, 'A restaurant name is required.');
+    if (!data.district) return fail(response, 400, 'A district is required, or the restaurant can never be suggested.');
+    const row = (await pool.query(
+      `INSERT INTO partner_venues(name,address,district,cuisine,latitude,longitude,created_by)
+       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+      [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, request.user.id])).rows[0];
+    return ok(response, { partner: row }, 201);
+  } catch (error) { next(error); }
+});
+
+app.patch('/api/admin/partners/:id', requireAdmin, async (request, response, next) => {
+  try {
+    const existing = (await pool.query('SELECT * FROM partner_venues WHERE id=$1', [request.params.id])).rows[0];
+    if (!existing) return fail(response, 404, 'That partner does not exist.');
+    const data = partnerBody({ ...existing, ...request.body });
+    if (!data.name) return fail(response, 400, 'A restaurant name is required.');
+    if (!data.district) return fail(response, 400, 'A district is required, or the restaurant can never be suggested.');
+    const active = request.body.isActive === undefined ? existing.is_active : !!request.body.isActive;
+    const row = (await pool.query(
+      `UPDATE partner_venues SET name=$1,address=$2,district=$3,cuisine=$4,latitude=$5,longitude=$6,
+              is_active=$7, updated_at=NOW() WHERE id=$8 RETURNING *`,
+      [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, active, request.params.id])).rows[0];
+    return ok(response, { partner: row });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/admin/partners/:id', requireAdmin, async (request, response, next) => {
+  try {
+    const result = await pool.query('DELETE FROM partner_venues WHERE id=$1 RETURNING id', [request.params.id]);
+    if (!result.rowCount) return fail(response, 404, 'That partner does not exist.');
+    return ok(response, { deleted: true });
   } catch (error) { next(error); }
 });
 
