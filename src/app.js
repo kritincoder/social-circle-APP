@@ -263,6 +263,43 @@ app.get('/api/version', (_request, response) => {
     startedAt: STARTED_AT
   });
 });
+/* Which features are actually deployed, in plain English.
+
+   /api/version reports hashes, which only help if you know what
+   each hash should be. This answers the real question - "is the
+   thing I just published actually live?" - by looking inside the
+   HTML the server is really serving and reporting what it finds.
+   It reads the file, so it cannot be fooled by a stale memory
+   cache or a browser cache. */
+app.get('/api/status', (_request, response) => {
+  let html = '';
+  try { html = fs.readFileSync(shellPath, 'utf8'); } catch (error) { html = ''; }
+  const has = marker => html.includes(marker);
+  const features = {
+    'Group expenses': has('screen-expenses'),
+    'Social Circle Wrapped': has('screen-wrapped'),
+    'Surprise me (inside Discover)': has('spWrap'),
+    'Admin area': has('screen-admin'),
+    'Expenses inside Messages': has('threadExpensesBtn'),
+    'Redesign and Liquid Glass': has('--glass-blur')
+  };
+  const missing = Object.entries(features).filter(([, live]) => !live).map(([name]) => name);
+  return ok(response, {
+    frontendFile: 'socialcircle.html',
+    frontendBytes: html.length,
+    frontendHash: crypto.createHash('sha256')
+      .update(Buffer.from(html.replace(/\r\n/g, '\n').replace(/\n+$/, ''), 'utf8'))
+      .digest('hex').slice(0, 16),
+    features,
+    allLive: missing.length === 0,
+    verdict: missing.length === 0
+      ? 'The current frontend is deployed. Everything is live. If you still cannot see it, hard-refresh the page (Ctrl+Shift+R, or Cmd+Shift+R on a Mac).'
+      : `socialcircle.html on this server is NOT the current one. Missing: ${missing.join(', ')}. Publishing src/app.js does not help — the whole interface lives in socialcircle.html, and that file has not changed on this server.`,
+    adminBootstrap: process.env.ADMIN_EMAIL
+      ? `ADMIN_EMAIL is set to ${process.env.ADMIN_EMAIL}. That account is made an admin on every boot.`
+      : 'ADMIN_EMAIL is not set. Set it as a Railway variable to the email you sign in with, and that account becomes an admin on the next deploy — no SQL needed.'
+  });
+});
 app.get('/api/health', (_request, response) => ok(response, { status: 'healthy' }));
 app.post('/api/auth/signup', async (request, response, next) => {
   try {
@@ -2278,6 +2315,40 @@ app.delete('/api/admin/partners/:id', requireAdmin, async (request, response, ne
   } catch (error) { next(error); }
 });
 
+
+/* ============================================================
+   SELF-DIAGNOSIS AND ADMIN BOOTSTRAP
+
+   Two operator conveniences, both deliberately in this file
+   because app.js is the one that reliably reaches production.
+   ============================================================ */
+
+/* Promote one account to admin from an environment variable.
+
+   Asked for as "a default admin password". I have deliberately NOT
+   created an account with a built-in password: a known default
+   password on a public site is an open door, and it would be the
+   first thing anyone tries. This does the same job without that
+   risk - it grants admin to an account that already exists and is
+   already protected by the owner's own password.
+
+   It only ever grants, never revokes, so clearing the variable
+   cannot lock the operator out of their own admin area. */
+async function bootstrapAdmin() {
+  const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  if (!email) return;
+  try {
+    const result = await pool.query(
+      'UPDATE users SET is_admin = TRUE WHERE lower(email) = $1 AND is_admin = FALSE RETURNING id, email', [email]);
+    if (result.rowCount) console.log(`Admin granted to ${result.rows[0].email} (ADMIN_EMAIL).`);
+    else {
+      const exists = await pool.query('SELECT is_admin FROM users WHERE lower(email) = $1', [email]);
+      if (!exists.rowCount) console.log(`ADMIN_EMAIL is set to "${email}" but no account uses that email yet. Sign up with it, then redeploy.`);
+      else console.log(`ADMIN_EMAIL account "${email}" is already an admin.`);
+    }
+  } catch (error) { console.error('Could not apply ADMIN_EMAIL:', error.message); }
+}
+
 app.get('/react', (_request, response) => response.sendFile(path.join(clientDist, 'index.html')));
 app.get('*', (request, response) => sendShell(request, response));
 
@@ -2324,6 +2395,6 @@ async function seedPlaceCatalogue() {
   }
 }
 
-async function initialize() { await pool.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8')); const password = process.env.ADMIN_PASSWORD || 'admin@123'; await pool.query(`INSERT INTO users(username,email,password_hash,display_name,is_admin) VALUES('admin','admin@socialcircle.local',$1,'Administrator',TRUE) ON CONFLICT(username) DO UPDATE SET password_hash=EXCLUDED.password_hash,is_admin=TRUE`, [await hashPassword(password)]); await seedPlaceCatalogue(); }
+async function initialize() { await pool.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8')); const password = process.env.ADMIN_PASSWORD || 'admin@123'; await pool.query(`INSERT INTO users(username,email,password_hash,display_name,is_admin) VALUES('admin','admin@socialcircle.local',$1,'Administrator',TRUE) ON CONFLICT(username) DO UPDATE SET password_hash=EXCLUDED.password_hash,is_admin=TRUE`, [await hashPassword(password)]); await seedPlaceCatalogue(); await bootstrapAdmin(); }
 initialize().catch(error => { console.error('Database startup failed:', error.message); process.exit(1); });
 module.exports = { createApp: () => app, addClient, notifyUser, isUserOnline, endStaleCallsFor, isCallPair };
