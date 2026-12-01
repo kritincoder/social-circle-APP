@@ -397,3 +397,79 @@ END $$;
 -- only while this is true, and counts shown to others respect it.
 ALTER TABLE event_interest ADD COLUMN IF NOT EXISTS visible BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE event_interest ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+-- ============================================================
+-- GROUP EXPENSE TRACKER
+-- Additive and idempotent. Nothing is dropped, no column retyped.
+--
+-- MONEY IS STORED AS INTEGER MINOR UNITS (paise/cents) in BIGINT.
+-- There is no floating-point money anywhere in this feature: a split
+-- of 100 paise three ways is 34+33+33, computed and stored exactly,
+-- so balances can never drift or disagree.
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS expenses (
+  id BIGSERIAL PRIMARY KEY,
+  circle_id BIGINT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+  outing_id BIGINT REFERENCES outings(id) ON DELETE SET NULL,
+  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  -- Who actually put the money down. May differ from who recorded it.
+  paid_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title VARCHAR(200) NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  category VARCHAR(20) NOT NULL DEFAULT 'Other'
+    CHECK (category IN ('Food','Travel','Tickets','Accommodation','Shopping','Activities','Other')),
+  -- Per-expense currency. The app has no single-currency assumption, so
+  -- balances are computed per currency and never summed across them.
+  currency CHAR(3) NOT NULL DEFAULT 'INR',
+  amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+  split_method VARCHAR(8) NOT NULL DEFAULT 'equal' CHECK (split_method IN ('equal','custom')),
+  spent_on DATE NOT NULL DEFAULT CURRENT_DATE,
+  receipt_url TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS expenses_circle_date ON expenses(circle_id, spent_on DESC, id DESC);
+CREATE INDEX IF NOT EXISTS expenses_outing ON expenses(outing_id);
+CREATE INDEX IF NOT EXISTS expenses_payer ON expenses(paid_by);
+
+-- One row per participant. The sum of share_minor for an expense always
+-- equals its amount_minor exactly; the routes enforce that in a transaction.
+CREATE TABLE IF NOT EXISTS expense_shares (
+  expense_id BIGINT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  share_minor BIGINT NOT NULL CHECK (share_minor >= 0),
+  PRIMARY KEY (expense_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS expense_shares_user ON expense_shares(user_id);
+
+-- A recorded settlement. This is bookkeeping only: no money moves through
+-- Social Circle, and nothing here claims a transfer took place.
+CREATE TABLE IF NOT EXISTS settlements (
+  id BIGSERIAL PRIMARY KEY,
+  circle_id BIGINT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+  from_user BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  to_user BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  currency CHAR(3) NOT NULL DEFAULT 'INR',
+  amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
+  note TEXT NOT NULL DEFAULT '',
+  recorded_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  settled_on DATE NOT NULL DEFAULT CURRENT_DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (from_user <> to_user)
+);
+CREATE INDEX IF NOT EXISTS settlements_circle ON settlements(circle_id, settled_on DESC);
+
+-- Audit trail. Deliberately has no FK to expenses, so the record of a
+-- deletion survives the row it describes.
+CREATE TABLE IF NOT EXISTS expense_audit (
+  id BIGSERIAL PRIMARY KEY,
+  expense_id BIGINT,
+  circle_id BIGINT NOT NULL,
+  actor_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  action VARCHAR(8) NOT NULL CHECK (action IN ('created','updated','deleted')),
+  snapshot JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS expense_audit_circle ON expense_audit(circle_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS expense_audit_expense ON expense_audit(expense_id);
