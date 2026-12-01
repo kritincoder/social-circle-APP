@@ -473,3 +473,52 @@ CREATE TABLE IF NOT EXISTS expense_audit (
 );
 CREATE INDEX IF NOT EXISTS expense_audit_circle ON expense_audit(circle_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS expense_audit_expense ON expense_audit(expense_id);
+
+/* ============================================================
+   PARTNER VENUES  (admin-managed restaurant onboarding)
+
+   Restaurants the operator has onboarded. Only an admin writes
+   here - there is no self-service signup and no approval queue,
+   so a row existing IS the approval.
+
+   These are the only thing "Surprise me" suggests, which is why
+   is_active matters: deactivating a partner removes it from
+   suggestions immediately without deleting the record or its
+   history.
+
+   Kept separate from `places` on purpose. `places` is a factual
+   catalogue with no commercial relationship attached; a partner
+   is a business arrangement, and mixing the two would make it
+   impossible to tell a neutral listing from a paid one.
+   ============================================================ */
+CREATE TABLE IF NOT EXISTS partner_venues (
+  id BIGSERIAL PRIMARY KEY,
+  name VARCHAR(180) NOT NULL,
+  address TEXT NOT NULL DEFAULT '',
+  district VARCHAR(80) NOT NULL DEFAULT '',
+  cuisine VARCHAR(80) NOT NULL DEFAULT '',
+  latitude NUMERIC(10,7),
+  longitude NUMERIC(10,7),
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS partner_venues_district_idx ON partner_venues(district) WHERE is_active;
+CREATE INDEX IF NOT EXISTS partner_venues_active_idx ON partner_venues(is_active);
+
+/* A partner is suggested once per member until they have seen the
+   whole list, so "surprise me again" does not loop. Cleared when
+   the member asks to start over. */
+CREATE TABLE IF NOT EXISTS partner_seen (
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  venue_id BIGINT NOT NULL REFERENCES partner_venues(id) ON DELETE CASCADE,
+  seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, venue_id)
+);
+
+/* Group expenses are now reached from the group conversation, so a
+   group carries whether it tracks them. Existing circles default to
+   TRUE: they may already have expenses recorded, and silently hiding
+   those would look like data loss. */
+ALTER TABLE circles ADD COLUMN IF NOT EXISTS expenses_enabled BOOLEAN NOT NULL DEFAULT TRUE;
