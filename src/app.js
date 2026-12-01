@@ -134,14 +134,60 @@ app.use((request, response, next) => {
    The mtime is checked on each request so `node --watch` development
    still picks up edits; the check is a single stat, not a read.
 ------------------------------------------------------------------ */
-const shellPath = path.join(root, 'socialcircle.html');
+/* WHICH FILE IS THE APPLICATION?
+
+   The interface has always been served from socialcircle.html. The repository
+   also contains an index.html left over from the Vite client scaffold, and
+   index.html is the obvious name for "the web page" - so a new build of the
+   interface can easily end up pasted there instead. When that happens the
+   deploy succeeds, every check passes, and the site still serves the old
+   interface, with nothing anywhere to say why.
+
+   So the server no longer trusts a filename. It looks at both candidates,
+   keeps the ones that actually contain the application shell, and serves the
+   most recently modified of those. Whichever file the interface was published
+   into, that is the one that goes live.
+
+   The marker is an element id that only the real shell has. A Vite stub, a
+   placeholder or an empty file does not match, so this can never promote
+   something that is not the application. */
+const SHELL_CANDIDATES = ['socialcircle.html', 'index.html'];
+const SHELL_MARKER = 'id="screen-home"';
 let shellCache = null;
+
+function resolveShellPath() {
+  const found = [];
+  for (const name of SHELL_CANDIDATES) {
+    const candidate = path.join(root, name);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile() || stat.size < 1000) continue;
+      // Read only the head; the marker is in the first screens of markup.
+      const handle = fs.openSync(candidate, 'r');
+      const buffer = Buffer.alloc(Math.min(stat.size, 262144));
+      fs.readSync(handle, buffer, 0, buffer.length, 0);
+      fs.closeSync(handle);
+      if (buffer.toString('utf8').includes(SHELL_MARKER)) found.push({ name, candidate, mtimeMs: stat.mtimeMs });
+    } catch (error) { /* unreadable or missing: not a candidate */ }
+  }
+  if (!found.length) return path.join(root, SHELL_CANDIDATES[0]);
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found[0].candidate;
+}
+
+// Kept as a getter so /api/status and the error path report the file actually
+// in use rather than the one the name suggests.
+function currentShellPath() { return resolveShellPath(); }
+const shellPath = path.join(root, 'socialcircle.html');
+
 function loadShell() {
-  const stat = fs.statSync(shellPath);
-  if (shellCache && shellCache.mtimeMs === stat.mtimeMs) return shellCache;
-  const raw = fs.readFileSync(shellPath);
+  const active = resolveShellPath();
+  const stat = fs.statSync(active);
+  if (shellCache && shellCache.path === active && shellCache.mtimeMs === stat.mtimeMs) return shellCache;
+  const raw = fs.readFileSync(active);
   const etag = '"' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24) + '"';
   shellCache = {
+    path: active,
     mtimeMs: stat.mtimeMs,
     raw,
     etag,
@@ -157,7 +203,7 @@ function loadShell() {
 }
 function sendShell(request, response) {
   let shell;
-  try { shell = loadShell(); } catch (error) { return response.sendFile(shellPath); }
+  try { shell = loadShell(); } catch (error) { return response.sendFile(currentShellPath()); }
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
   response.setHeader('ETag', shell.etag);
   response.setHeader('Vary', 'Accept-Encoding');
@@ -273,7 +319,8 @@ app.get('/api/version', (_request, response) => {
    cache or a browser cache. */
 app.get('/api/status', (_request, response) => {
   let html = '';
-  try { html = fs.readFileSync(shellPath, 'utf8'); } catch (error) { html = ''; }
+  const active = currentShellPath();
+  try { html = fs.readFileSync(active, 'utf8'); } catch (error) { html = ''; }
   const has = marker => html.includes(marker);
   const features = {
     'Group expenses': has('screen-expenses'),
@@ -285,7 +332,10 @@ app.get('/api/status', (_request, response) => {
   };
   const missing = Object.entries(features).filter(([, live]) => !live).map(([name]) => name);
   return ok(response, {
-    frontendFile: 'socialcircle.html',
+    frontendFile: path.basename(active),
+    servedFrom: path.basename(active) === 'socialcircle.html'
+      ? 'socialcircle.html, the usual file.'
+      : `${path.basename(active)} — the newest file that actually contains the application. Rename it to socialcircle.html when convenient; it works either way.`,
     frontendBytes: html.length,
     frontendHash: crypto.createHash('sha256')
       .update(Buffer.from(html.replace(/\r\n/g, '\n').replace(/\n+$/, ''), 'utf8'))
@@ -293,8 +343,8 @@ app.get('/api/status', (_request, response) => {
     features,
     allLive: missing.length === 0,
     verdict: missing.length === 0
-      ? 'The current frontend is deployed. Everything is live. If you still cannot see it, hard-refresh the page (Ctrl+Shift+R, or Cmd+Shift+R on a Mac).'
-      : `socialcircle.html on this server is NOT the current one. Missing: ${missing.join(', ')}. Publishing src/app.js does not help — the whole interface lives in socialcircle.html, and that file has not changed on this server.`,
+      ? `The current interface is live, served from ${path.basename(active)}. If you still cannot see it, hard-refresh the page (Ctrl+Shift+R, or Cmd+Shift+R on a Mac).`
+      : `The interface on this server is not the current one. Missing: ${missing.join(', ')}. The whole interface is one HTML file — publishing src/app.js alone cannot make these appear.`,
     adminBootstrap: process.env.ADMIN_EMAIL
       ? `ADMIN_EMAIL is set to ${process.env.ADMIN_EMAIL}. That account is made an admin on every boot.`
       : 'ADMIN_EMAIL is not set. Set it as a Railway variable to the email you sign in with, and that account becomes an admin on the next deploy — no SQL needed.'
