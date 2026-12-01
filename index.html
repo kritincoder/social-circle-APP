@@ -489,6 +489,32 @@ svg{display:block;}
 .reviewCard{border:1px solid var(--line); border-radius:14px; padding:14px 16px; margin-bottom:10px; background:var(--card-bg);}
 /* --- Stage 3: plan cards, polls, calendar (all theme-token driven) --- */
 .planCard{border:1px solid var(--line); border-radius:14px; padding:15px 16px; margin-bottom:10px; background:var(--card-bg);}
+/* --- group expenses (theme-token driven) --- */
+.expTotals{display:flex; gap:10px; flex-wrap:wrap; margin-bottom:18px;}
+.expTotal{flex:1 1 140px; border:1px solid var(--line); border-radius:14px; padding:14px 16px; background:var(--card-bg);}
+.expTotalLabel{display:block; font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:.05em; color:var(--ink-soft); margin-bottom:5px;}
+.expTotal strong{font-family:'IBM Plex Mono',monospace; font-size:19px; color:var(--ink);}
+.expMembers{margin-bottom:6px;}
+.expMember{display:flex; align-items:center; gap:11px; border:1px solid var(--line); border-radius:14px;
+  padding:11px 14px; margin-bottom:8px; background:var(--card-bg);}
+.expMember h5{font-size:14px; font-weight:600; color:var(--ink);}
+.expNet{font-size:12.5px; font-weight:600; white-space:nowrap; flex-shrink:0;}
+.expAmt{font-family:'IBM Plex Mono',monospace; font-size:16px; color:var(--ink); flex-shrink:0;}
+.expOweRow{display:flex; align-items:center; gap:10px; flex-wrap:wrap; border:1px solid var(--line);
+  border-radius:12px; padding:11px 14px; margin-bottom:8px; background:var(--card-bg);}
+.expOweWho{font-size:13.5px; font-weight:600; color:var(--ink);}
+.expOweArrow{color:var(--ink-soft);}
+.expOweAmt{font-family:'IBM Plex Mono',monospace; font-size:14px; color:var(--ink); margin-left:auto;}
+.exPerson{display:flex; align-items:center; gap:8px; font-size:13.5px; font-weight:400; text-transform:none;
+  letter-spacing:0; color:var(--ink); margin-bottom:7px;}
+.exPerson input[type=checkbox]{width:auto; flex-shrink:0;}
+.exPerson .exShare{width:110px; margin-left:auto; flex-shrink:0; padding:7px 10px; font-family:'IBM Plex Mono',monospace;}
+@media (max-width:560px){
+  .expTotal{flex:1 1 100%;}
+  .expOweAmt{margin-left:0;}
+  .exPerson .exShare{width:88px;}
+}
+
 .planCard.chosen{border-color:var(--ok-text); box-shadow:0 0 0 1px var(--ok-text) inset;}
 .planCardTop{display:flex; align-items:center; justify-content:space-between; gap:12px;}
 .planCard h4{font-size:14.5px; font-weight:600; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
@@ -816,6 +842,33 @@ svg{display:block;}
   </section>
 
   <!-- SHORTLIST: what the user swiped right on -->
+  <!-- GROUP EXPENSES -->
+  <section class="screen" id="screen-expenses">
+    <div class="screenInner">
+      <h2 class="screenTitle">Group expenses</h2>
+      <p class="screenSub">Who paid, who owes what, and what is left to settle. Tracking only &mdash; Social Circle never moves money.</p>
+      <div class="districtBar">
+        <span class="districtBarLabel">Circle</span>
+        <select id="expCircleSelect" class="districtSelect" aria-label="Which circle"></select>
+        <button class="pillBtn primary" id="expAddBtn">Add expense</button>
+        <button class="pillBtn" id="expSettleBtn">Record a settlement</button>
+      </div>
+      <div id="expDashboard"></div>
+      <section class="homeSection">
+        <div class="homeSectionHead"><h3>Who owes whom</h3></div>
+        <div id="expOwes"></div>
+      </section>
+      <section class="homeSection">
+        <div class="homeSectionHead"><h3>Expenses</h3></div>
+        <div id="expList"></div>
+      </section>
+      <section class="homeSection">
+        <div class="homeSectionHead"><h3>Settlements recorded</h3></div>
+        <div id="expSettlements"></div>
+      </section>
+    </div>
+  </section>
+
   <section class="screen" id="screen-shortlist">
     <div class="screenInner">
       <h2 class="screenTitle">Shortlist</h2>
@@ -1122,6 +1175,7 @@ const ICONS = {
   circle: '<circle cx="9" cy="8" r="3"/><circle cx="17" cy="11" r="2.4"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M14.2 15c2.6.3 4.6 2.1 4.6 5"/>',
   swipe: '<polyline points="17 2.5 21.5 2.5 21.5 7"/><line x1="3" y1="21" x2="21.5" y2="2.5"/><polyline points="21.5 16.5 21.5 21.5 16.5 21.5"/><line x1="14" y1="14" x2="21.5" y2="21.5"/><line x1="3" y1="3" x2="9" y2="9"/>',
   pin: '<path d="M12 21s-7-7.4-7-12a7 7 0 0114 0c0 4.6-7 12-7 12z"/><circle cx="12" cy="9" r="2.4"/>',
+  wallet: '<rect x="2.5" y="6" width="19" height="13" rx="2.5"/><path d="M2.5 10h19"/><circle cx="17" cy="14.5" r="1.2"/>',
   calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="8" y1="3" x2="8" y2="7"/><line x1="16" y1="3" x2="16" y2="7"/>',
   message: '<path d="M21 11.5a8.5 8.5 0 01-8.5 8.5H6l-3 3V11.5a8.5 8.5 0 018.5-8.5h1a8.5 8.5 0 018.5 8.5z"/>',
   profile: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>',
@@ -1509,6 +1563,16 @@ const api = window.SocialCircleAPI = Object.freeze({
     remove:(kind,id)=>apiCallRaw(`/api/shortlist/${kind}/${encodeURIComponent(id)}`,{method:'DELETE'})
   },
   calendar:days=>apiCallRaw('/api/calendar'+(days?('?days='+days):''),{method:'GET'}),
+  expenses: {
+    board:circleId=>apiCallRaw(`/api/circles/${circleId}/expenses`,{method:'GET'}),
+    create:(circleId,data)=>apiCallRaw(`/api/circles/${circleId}/expenses`,{method:'POST',body:JSON.stringify(data)}),
+    get:id=>apiCallRaw(`/api/expenses/${id}`,{method:'GET'}),
+    update:(id,data)=>apiCallRaw(`/api/expenses/${id}`,{method:'PATCH',body:JSON.stringify(data)}),
+    remove:id=>apiCallRaw(`/api/expenses/${id}`,{method:'DELETE'}),
+    settle:(circleId,data)=>apiCallRaw(`/api/circles/${circleId}/settlements`,{method:'POST',body:JSON.stringify(data)}),
+    unsettle:id=>apiCallRaw(`/api/settlements/${id}`,{method:'DELETE'}),
+    audit:circleId=>apiCallRaw(`/api/circles/${circleId}/expense-audit`,{method:'GET'})
+  },
   districts:()=>apiCallRaw('/api/districts',{method:'GET'}),
   react:(itemType,itemId,reaction)=>apiCallRaw('/api/reactions',{method:'POST',body:JSON.stringify({itemType,itemId,reaction})})
 });
@@ -1549,7 +1613,7 @@ function enterApp(user){
     // District, circle reviews, real events and the swipe deck.
     loadDiscoveryData();
     // Outings, polls, shortlist and calendar.
-    loadPlan(true); loadShortlist(true); loadCalendar(true);
+    loadPlan(true); loadShortlist(true); loadCalendar(true); loadExpenses(true);
     startLocationSharing();
   }
   const params=new URLSearchParams(location.search);
@@ -1788,6 +1852,7 @@ const NAV_SECONDARY = [
   {id:'districts', label:'Districts', ic:'pin'},
   {id:'events', label:'Events', ic:'calendar'},
   {id:'plan', label:'Plan together', ic:'circle'},
+  {id:'expenses', label:'Group expenses', ic:'wallet'},
   {id:'shortlist', label:'Shortlist', ic:'heart'},
   {id:'calendar', label:'Calendar', ic:'calendar'},
   {id:'messages', label:'Messages', ic:'message'},
@@ -1843,6 +1908,7 @@ function switchScreen(id){
   if(id==='plan' && backendAvailable && currentUser && currentUser.id){ loadPlan(true); }
   if(id==='shortlist' && backendAvailable && currentUser && currentUser.id){ loadShortlist(true); }
   if(id==='calendar' && backendAvailable && currentUser && currentUser.id){ loadCalendar(true); }
+  if(id==='expenses' && backendAvailable && currentUser && currentUser.id){ loadExpenses(true); }
 }
 document.querySelectorAll('[data-screen]').forEach(el=>{
   if(el.classList.contains('navItem')) return;
@@ -3174,6 +3240,382 @@ function renderCalendar(){
   const b=document.getElementById('newPollBtn');   if(b) b.onclick=()=>openPollForm();
   const c=document.getElementById('planRefreshBtn'); if(c) c.onclick=()=>loadPlan(true);
   renderOutings(); renderPolls(); renderShortlist(); renderCalendar();
+})();
+
+
+/* =========================================================
+   GROUP EXPENSE TRACKER UI
+   Every figure shown here comes from the backend, which derives it
+   from stored rows. The client never computes a balance it then
+   displays as authoritative; the only arithmetic done here is the
+   live "shares so far" hint while typing a custom split, and that is
+   recomputed server-side before anything is saved.
+========================================================= */
+var expBoard=null, expCircleId=null, expLoading=false, expError=null;
+
+// Minor units -> a display string. No rounding happens here: the server
+// already sent exact integers.
+function money(minor, currency){
+  const n=Number(minor)||0;
+  const sign=n<0?'-':'';
+  const abs=Math.abs(n);
+  const s=(abs/100).toFixed(2);
+  const sym={INR:'₹',USD:'$',EUR:'€',GBP:'£'}[String(currency||'INR').toUpperCase()];
+  return sign+(sym||((currency||'INR')+' '))+s;
+}
+function parseMoneyToMinor(v){
+  const s=String(v==null?'':v).trim();
+  if(!/^\d+(\.\d{1,2})?$/.test(s)) return null;
+  const [w,f='']=s.split('.');
+  return Number(w)*100 + Number((f+'00').slice(0,2));
+}
+
+async function loadExpenses(force){
+  if(!backendAvailable) return;
+  if(expLoading && !force) return;
+  // Make sure we know which circles this user is in.
+  if(!myCircles.length){
+    const cr=await api.circles.list().catch(()=>null);
+    myCircles = (cr&&cr.ok&&cr.json&&cr.json.data ? (cr.json.data.circles||[]) : []);
+  }
+  renderExpCircleSelect();
+  if(!myCircles.length){ expBoard=null; renderExpenses(); return; }
+  if(!expCircleId || !myCircles.some(c=>String(c.id)===String(expCircleId))) expCircleId=myCircles[0].id;
+  expLoading=true; expError=null; renderExpenses();
+  const r=await api.expenses.board(expCircleId).catch(()=>null);
+  expLoading=false;
+  if(!r||!r.ok||!r.json||!r.json.data){ expError='Could not load expenses for this circle.'; expBoard=null; }
+  else expBoard=r.json.data;
+  renderExpenses();
+}
+function renderExpCircleSelect(){
+  const sel=document.getElementById('expCircleSelect'); if(!sel) return;
+  if(!myCircles.length){ sel.innerHTML='<option value="">No circles yet</option>'; sel.disabled=true; return; }
+  sel.disabled=false;
+  sel.innerHTML=myCircles.map(c=>'<option value="'+escAttr(c.id)+'"'+(String(c.id)===String(expCircleId)?' selected':'')+'>'+escHtml(c.name)+'</option>').join('');
+  sel.onchange=()=>{ expCircleId=sel.value; loadExpenses(true); };
+}
+function renderExpenses(){
+  const dash=document.getElementById('expDashboard');
+  const owesEl=document.getElementById('expOwes');
+  const listEl=document.getElementById('expList');
+  const setEl=document.getElementById('expSettlements');
+  if(!dash) return;
+  const addBtn=document.getElementById('expAddBtn'), setBtn=document.getElementById('expSettleBtn');
+  if(addBtn) addBtn.disabled=!myCircles.length;
+  if(setBtn) setBtn.disabled=!myCircles.length;
+
+  if(!myCircles.length){
+    dash.innerHTML=emptyBlock('You are not in a circle yet.',
+      'Group expenses belong to a circle, so there is nobody to split with. Create a circle from the Circle screen first.',
+      '<button class="pillBtn primary" onclick="switchScreen(\'circle\')">Go to Circle</button>');
+    owesEl.innerHTML=''; listEl.innerHTML=''; setEl.innerHTML='';
+    return;
+  }
+  if(expLoading){ dash.innerHTML='<p class="screenSub">Loading expenses...</p>'; owesEl.innerHTML=''; listEl.innerHTML=''; setEl.innerHTML=''; return; }
+  if(expError){
+    dash.innerHTML=emptyBlock(expError,'Check your connection and try again.',
+      '<button class="pillBtn" onclick="loadExpenses(true)">Try again</button>');
+    owesEl.innerHTML=''; listEl.innerHTML=''; setEl.innerHTML='';
+    return;
+  }
+  if(!expBoard){ dash.innerHTML=''; return; }
+
+  /* --- dashboard: totals per currency, then each member's position --- */
+  const totals=expBoard.totals||[];
+  dash.innerHTML =
+    '<div class="expTotals">'
+    + (totals.length
+        ? totals.map(t=>'<div class="expTotal"><span class="expTotalLabel">Total spent'
+            + (totals.length>1?(' ('+escHtml(t.currency)+')'):'')+'</span>'
+            + '<strong>'+money(t.minor,t.currency)+'</strong></div>').join('')
+        : '<div class="expTotal"><span class="expTotalLabel">Total spent</span><strong>'+money(0,'INR')+'</strong></div>')
+    + '<div class="expTotal"><span class="expTotalLabel">Expenses</span><strong>'+(expBoard.expenseCount||0)+'</strong></div>'
+    + '<div class="expTotal"><span class="expTotalLabel">Members</span><strong>'+((expBoard.members||[]).length)+'</strong></div>'
+    + '</div>'
+    + ((expBoard.balances||[]).length
+      ? '<div class="expMembers">'+expBoard.balances.map(b=>{
+          const owed = b.netMinor<0, owedTo = b.netMinor>0;
+          const tone = owed?'var(--warn-text)':(owedTo?'var(--ok-text)':'var(--ink-soft)');
+          const label = owed?('owes '+money(-b.netMinor,b.currency))
+                      : owedTo?('is owed '+money(b.netMinor,b.currency))
+                      : 'settled up';
+          return '<div class="expMember">'
+            + (b.photo?('<img class="reviewAvatar" src="'+escAttr(b.photo)+'" alt="">')
+                      :('<div class="reviewAvatar">'+escHtml(initials(b.displayName))+'</div>'))
+            + '<div style="flex:1;min-width:0;"><h5>'+escHtml(b.displayName)
+            +   (expBoard.totals.length>1?(' <span class="statusPill">'+escHtml(b.currency)+'</span>'):'')+'</h5>'
+            + '<p class="screenSub">paid '+money(b.paidMinor,b.currency)+' · share '+money(b.shareMinor,b.currency)+'</p></div>'
+            + '<span class="expNet" style="color:'+tone+';">'+escHtml(label)+'</span>'
+            + '</div>';
+        }).join('')+'</div>'
+      : '');
+
+  /* --- who owes whom --- */
+  const owes=expBoard.owes||[];
+  owesEl.innerHTML = owes.length
+    ? owes.map(o=>'<div class="expOweRow">'
+        + '<span class="expOweWho">'+escHtml(o.fromName)+'</span>'
+        + '<span class="expOweArrow" aria-hidden="true">→</span>'
+        + '<span class="expOweWho">'+escHtml(o.toName)+'</span>'
+        + '<span class="expOweAmt">'+money(o.amountMinor,o.currency)+'</span>'
+        + '<button class="pillBtn" data-quick=\''+escAttr(JSON.stringify({f:o.fromUserId,t:o.toUserId,a:o.amount,c:o.currency}))+'\'>Settle</button>'
+        + '</div>').join('')
+      + '<p class="screenSub" style="margin-top:10px;">These are the fewest transfers that clear every balance. Recording one is bookkeeping only.</p>'
+    : emptyBlock('Everyone is square.','No outstanding balances in this circle.');
+  owesEl.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{
+    let q={}; try{ q=JSON.parse(b.dataset.quick); }catch(e){}
+    openSettlementForm(q);
+  });
+
+  /* --- expense list --- */
+  const list=expBoard.expenses||[];
+  listEl.innerHTML = list.length
+    ? list.map(e=>'<div class="planCard">'
+        + '<div class="planCardTop"><div style="min-width:0;">'
+        +   '<h4>'+escHtml(e.title)+'</h4>'
+        +   '<p class="screenSub">'+escHtml(e.category)+' · paid by '+escHtml(e.payer_name)
+        +     ' · '+escHtml(String(e.spent_on).slice(0,10))
+        +     ' · split '+(e.split_method==='custom'?'manually':'equally')+' '+e.participant_count+' ways'
+        +     (e.outing_title?(' · '+escHtml(e.outing_title)):'')+'</p>'
+        +   (e.description?('<p class="screenSub" style="margin-top:4px;">'+escHtml(e.description)+'</p>'):'')
+        + '</div><strong class="expAmt">'+money(e.amountMinor,e.currency)+'</strong></div>'
+        + '<div class="feedMeta" style="margin-top:10px;">'
+        +   '<button class="pillBtn" data-view="'+escAttr(e.id)+'">Breakdown</button>'
+        +   (e.can_edit?'<button class="pillBtn" data-edit="'+escAttr(e.id)+'">Edit</button>':'')
+        +   (e.can_edit?'<button class="pillBtn" data-del="'+escAttr(e.id)+'">Delete</button>':'')
+        + '</div></div>').join('')
+    : emptyBlock('No expenses yet.','Add the first one and the split, balances and settlement suggestions appear here.',
+        '<button class="pillBtn primary" onclick="openExpenseForm()">Add expense</button>');
+  listEl.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>openExpenseBreakdown(b.dataset.view));
+  listEl.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>openExpenseForm(b.dataset.edit));
+  listEl.querySelectorAll('[data-del]').forEach(b=>b.onclick=async ()=>{
+    if(!confirm('Delete this expense? Balances will be recalculated. This cannot be undone.')) return;
+    const r=await api.expenses.remove(b.dataset.del).catch(()=>null);
+    if(!r||!r.ok) return toast((r&&r.json&&r.json.error&&r.json.error.message)||'Could not delete that expense');
+    toast('Expense deleted'); loadExpenses(true);
+  });
+
+  /* --- settlements --- */
+  const sets=expBoard.settlements||[];
+  setEl.innerHTML = sets.length
+    ? sets.map(s=>'<div class="expOweRow">'
+        + '<span class="expOweWho">'+escHtml(s.from_name)+'</span>'
+        + '<span class="expOweArrow" aria-hidden="true">→</span>'
+        + '<span class="expOweWho">'+escHtml(s.to_name)+'</span>'
+        + '<span class="expOweAmt">'+money(s.amountMinor,s.currency)+'</span>'
+        + '<span class="screenSub">'+escHtml(String(s.settled_on).slice(0,10))+'</span>'
+        + '<button class="pillBtn" data-unsettle="'+escAttr(s.id)+'">Remove</button>'
+        + '</div>').join('')
+    : '<p class="screenSub">Nothing settled yet.</p>';
+  setEl.querySelectorAll('[data-unsettle]').forEach(b=>b.onclick=async ()=>{
+    if(!confirm('Remove this settlement record? Balances will go back to what they were.')) return;
+    const r=await api.expenses.unsettle(b.dataset.unsettle).catch(()=>null);
+    if(!r||!r.ok) return toast((r&&r.json&&r.json.error&&r.json.error.message)||'Could not remove that');
+    toast('Settlement removed'); loadExpenses(true);
+  });
+}
+
+/* ---------- breakdown ---------- */
+async function openExpenseBreakdown(id){
+  const r=await api.expenses.get(id).catch(()=>null);
+  if(!r||!r.ok||!r.json||!r.json.data){ toast('Could not open that expense'); return; }
+  const e=r.json.data.expense;
+  openFormSheet('<h3 style="font-size:17px;font-weight:600;">'+escHtml(e.title)+'</h3>',
+    '<p class="screenSub" style="margin-bottom:12px;">'+money(e.amountMinor,e.currency)
+      +' · '+escHtml(e.category)+' · paid by '+escHtml(e.payer_name)
+      +' · '+escHtml(String(e.spent_on).slice(0,10))+'</p>'
+    + (e.description?('<p style="font-size:13.5px;line-height:1.5;margin-bottom:12px;">'+escHtml(e.description)+'</p>'):'')
+    + '<div class="formRow"><label>Split '+(e.split_method==='custom'?'manually':'equally')+'</label>'
+    + e.shares.map(s=>'<div class="expOweRow"><span class="expOweWho" style="flex:1;">'+escHtml(s.displayName)+'</span>'
+        + '<span class="expOweAmt">'+money(s.shareMinor,e.currency)+'</span></div>').join('')
+    + '</div>'
+    + '<p class="screenSub">Shares add up to '
+    +   money(e.shares.reduce((a,s)=>a+s.shareMinor,0),e.currency)
+    +   ', which is exactly the expense total.</p>');
+}
+
+/* ---------- add / edit ---------- */
+async function openExpenseForm(editId){
+  if(!backendAvailable){ toast('Sign in to add an expense'); return; }
+  if(!expBoard){ toast('Pick a circle first'); return; }
+  let existing=null;
+  if(editId){
+    const r=await api.expenses.get(editId).catch(()=>null);
+    if(!r||!r.ok||!r.json||!r.json.data){ toast('Could not open that expense'); return; }
+    existing=r.json.data.expense;
+  }
+  const members=expBoard.members||[];
+  const outings=(outings_forCircle()||[]);
+  const chosen=new Set(existing? existing.shares.map(s=>String(s.userId)) : members.map(m=>String(m.id)));
+  const cats=expBoard.categories||['Food','Travel','Tickets','Accommodation','Shopping','Activities','Other'];
+  openFormSheet('<h3 style="font-size:17px;font-weight:600;">'+(existing?'Edit expense':'Add expense')+'</h3>',
+    '<p class="screenSub" style="margin-bottom:14px;">Amounts are stored to the paisa. A manual split has to add up to the total exactly &mdash; the form tells you if it does not.</p>'
+    + '<div class="formRow"><label>What was it?</label><input id="exTitle" maxlength="200" placeholder="e.g. Dinner at CyberHub" value="'+escAttr(existing?existing.title:'')+'"></div>'
+    + '<div class="formRow"><label>Amount</label><input id="exAmount" inputmode="decimal" placeholder="0.00" value="'+escAttr(existing?existing.amount:'')+'"></div>'
+    + '<div class="formRow"><label>Currency</label><input id="exCurrency" maxlength="3" style="text-transform:uppercase;" value="'+escAttr(existing?existing.currency:'INR')+'"></div>'
+    + '<div class="formRow"><label>Who paid?</label><select id="exPaidBy">'
+    +   members.map(m=>'<option value="'+escAttr(m.id)+'"'+((existing?String(existing.paid_by):String(currentUser&&currentUser.id))===String(m.id)?' selected':'')+'>'+escHtml(m.display_name||m.username)+'</option>').join('')
+    + '</select></div>'
+    + '<div class="formRow"><label>Category</label><select id="exCat">'
+    +   cats.map(c=>'<option'+((existing?existing.category:'Other')===c?' selected':'')+'>'+escHtml(c)+'</option>').join('')
+    + '</select></div>'
+    + '<div class="formRow"><label>Date</label><input id="exDate" type="date" value="'+escAttr(existing?String(existing.spent_on).slice(0,10):new Date().toISOString().slice(0,10))+'"></div>'
+    + (outings.length?('<div class="formRow"><label>Part of an outing? (optional)</label><select id="exOuting"><option value="">Not linked</option>'
+        + outings.map(o=>'<option value="'+escAttr(o.id)+'"'+((existing&&String(existing.outing_id)===String(o.id))?' selected':'')+'>'+escHtml(o.title)+'</option>').join('')+'</select></div>'):'')
+    + '<div class="formRow"><label>Split between</label><div id="exPeople">'
+    +   members.map(m=>'<label class="exPerson"><input type="checkbox" value="'+escAttr(m.id)+'"'+(chosen.has(String(m.id))?' checked':'')+'> '
+        + escHtml(m.display_name||m.username)
+        + '<input class="exShare" data-for="'+escAttr(m.id)+'" inputmode="decimal" placeholder="auto" value="'
+        + escAttr(existing&&existing.split_method==='custom' ? (existing.shares.find(s=>String(s.userId)===String(m.id))||{}).share||'' : '')+'"></label>').join('')
+    + '</div></div>'
+    + '<div class="formRow"><label style="display:flex;gap:8px;align-items:center;text-transform:none;letter-spacing:0;font-size:13.5px;color:var(--ink);">'
+    +   '<input type="checkbox" id="exCustom" style="width:auto;"'+((existing&&existing.split_method==='custom')?' checked':'')+'> Enter each share manually</label></div>'
+    + '<p class="screenSub" id="exSplitHint"></p>'
+    + '<div class="feedMeta" id="exRebalanceRow" style="margin:-4px 0 12px;display:none;">'
+    +   '<button class="pillBtn" type="button" id="exRebalance">Split the new total equally</button></div>'
+    + '<div class="formRow"><label>Note (optional)</label><textarea id="exDesc" maxlength="2000">'+escHtml(existing?existing.description:'')+'</textarea></div>'
+    + '<p class="screenSub" id="exErr" style="color:var(--coral);display:none;"></p>'
+    + '<button class="pillBtn primary" id="exSubmit" style="width:100%;padding:12px;">'+(existing?'Save changes':'Add expense')+'</button>');
+
+  const custom=document.getElementById('exCustom');
+  const hint=document.getElementById('exSplitHint');
+  const syncMode=()=>{
+    const on=custom.checked;
+    document.querySelectorAll('.exShare').forEach(i=>{ i.style.display=on?'':'none'; });
+    updateHint();
+  };
+  // Live hint only. The server recomputes and rejects anything that does not add up.
+  const updateHint=()=>{
+    const total=parseMoneyToMinor(document.getElementById('exAmount').value);
+    const picked=Array.from(document.querySelectorAll('#exPeople input[type=checkbox]:checked')).map(c=>c.value);
+    if(!custom.checked){
+      if(total===null||!picked.length){ hint.textContent=''; return; }
+      const base=Math.floor(total/picked.length), rem=total-base*picked.length;
+      hint.textContent='Equal split: '+picked.length+' × '+money(base,document.getElementById('exCurrency').value)
+        + (rem?(', with '+rem+' extra paisa spread across the first '+rem+' '+(rem===1?'person':'people')+' so it adds up exactly'):'');
+      return;
+    }
+    let sum=0, bad=false;
+    picked.forEach(id=>{
+      const el=document.querySelector('.exShare[data-for="'+id+'"]');
+      const v=parseMoneyToMinor(el.value); if(v===null && String(el.value||'').trim()!=='0'){ bad=true; return; }
+      sum += (v===null?0:v);
+    });
+    const cur=document.getElementById('exCurrency').value;
+    if(total===null){ hint.textContent='Enter the total first.'; return; }
+    const diff=sum-total;
+    hint.textContent = diff===0
+      ? ('Shares add up to '+money(sum,cur)+' — exactly right.')
+      : ('Shares add up to '+money(sum,cur)+', which is '+(diff>0?'over':'under')+' by '+money(Math.abs(diff),cur)+'.');
+    hint.style.color = diff===0 ? 'var(--ok-text)' : 'var(--warn-text)';
+    // Offer the one-click fix only while the split actually does not add up.
+    const row=document.getElementById('exRebalanceRow');
+    if(row) row.style.display = diff===0 ? 'none' : '';
+  };
+  // Refill the share boxes with an exact equal split of the current total, using
+  // the same remainder rule the server uses, so it is accepted first time.
+  const rebalance=()=>{
+    const total=parseMoneyToMinor(document.getElementById('exAmount').value);
+    const picked=Array.from(document.querySelectorAll('#exPeople input[type=checkbox]:checked')).map(c=>Number(c.value));
+    if(total===null||!picked.length) return;
+    const ids=[...picked].sort((a,b)=>a-b);
+    const base=Math.floor(total/ids.length);
+    let rem=total-base*ids.length;
+    ids.forEach(id=>{
+      const extra=rem>0?1:0; if(rem>0) rem--;
+      const el=document.querySelector('.exShare[data-for="'+id+'"]');
+      if(el) el.value=((base+extra)/100).toFixed(2);
+    });
+    updateHint();
+  };
+  custom.onchange=syncMode;
+  const rb=document.getElementById('exRebalance'); if(rb) rb.onclick=rebalance;
+  document.getElementById('exAmount').oninput=updateHint;
+  document.getElementById('exCurrency').oninput=updateHint;
+  document.querySelectorAll('#exPeople input[type=checkbox]').forEach(c=>c.onchange=updateHint);
+  document.querySelectorAll('.exShare').forEach(i=>i.oninput=updateHint);
+  syncMode();
+
+  document.getElementById('exSubmit').onclick=async ()=>{
+    const err=document.getElementById('exErr');
+    const show=m=>{ err.textContent=m; err.style.display='block'; };
+    const val=id=>((document.getElementById(id)||{}).value||'').trim();
+    const picked=Array.from(document.querySelectorAll('#exPeople input[type=checkbox]:checked')).map(c=>Number(c.value));
+    if(!val('exTitle')) return show('Give the expense a title.');
+    if(parseMoneyToMinor(val('exAmount'))===null) return show('Enter a positive amount with at most two decimal places.');
+    if(!picked.length) return show('Pick at least one person to split between.');
+    const body={
+      title:val('exTitle'), amount:val('exAmount'), currency:val('exCurrency')||'INR',
+      category:val('exCat'), description:val('exDesc'), paidBy:Number(val('exPaidBy')),
+      spentOn:val('exDate'), participantIds:picked,
+      splitMethod: custom.checked?'custom':'equal'
+    };
+    const outSel=document.getElementById('exOuting');
+    if(outSel && outSel.value) body.outingId=Number(outSel.value);
+    if(custom.checked){
+      body.shares={};
+      for(const id of picked){
+        const el=document.querySelector('.exShare[data-for="'+id+'"]');
+        body.shares[String(id)]=String(el.value||'').trim()||'0';
+      }
+    }
+    const btn=document.getElementById('exSubmit'); btn.disabled=true; btn.textContent='Saving...';
+    const r = existing ? await api.expenses.update(existing.id, body).catch(()=>null)
+                       : await api.expenses.create(expCircleId, body).catch(()=>null);
+    btn.disabled=false; btn.textContent=existing?'Save changes':'Add expense';
+    if(!r||!r.ok) return show((r&&r.json&&r.json.error&&r.json.error.message)||'Could not save that expense.');
+    closeFormSheet(); toast(existing?'Expense updated':'Expense added'); loadExpenses(true);
+  };
+}
+// Outings belonging to the selected circle, for optionally linking an expense.
+function outings_forCircle(){
+  if(!expCircleId) return [];
+  return (outings||[]).filter(o=>String(o.circle_id)===String(expCircleId));
+}
+
+/* ---------- settlements ---------- */
+function openSettlementForm(prefill){
+  if(!expBoard){ toast('Pick a circle first'); return; }
+  const p=prefill||{};
+  const members=expBoard.members||[];
+  openFormSheet('<h3 style="font-size:17px;font-weight:600;">Record a settlement</h3>',
+    '<p class="screenSub" style="margin-bottom:14px;">This records that money changed hands outside the app. Social Circle does not move money and does not check that it did.</p>'
+    + '<div class="formRow"><label>Who paid</label><select id="seFrom">'
+    +   members.map(m=>'<option value="'+escAttr(m.id)+'"'+(String(p.f)===String(m.id)?' selected':'')+'>'+escHtml(m.display_name||m.username)+'</option>').join('')
+    + '</select></div>'
+    + '<div class="formRow"><label>Who received</label><select id="seTo">'
+    +   members.map(m=>'<option value="'+escAttr(m.id)+'"'+(String(p.t)===String(m.id)?' selected':'')+'>'+escHtml(m.display_name||m.username)+'</option>').join('')
+    + '</select></div>'
+    + '<div class="formRow"><label>Amount</label><input id="seAmount" inputmode="decimal" placeholder="0.00" value="'+escAttr(p.a||'')+'"></div>'
+    + '<div class="formRow"><label>Currency</label><input id="seCurrency" maxlength="3" style="text-transform:uppercase;" value="'+escAttr(p.c||'INR')+'"></div>'
+    + '<div class="formRow"><label>Date</label><input id="seDate" type="date" value="'+new Date().toISOString().slice(0,10)+'"></div>'
+    + '<div class="formRow"><label>Note (optional)</label><input id="seNote" maxlength="500" placeholder="e.g. cash, UPI"></div>'
+    + '<p class="screenSub" id="seErr" style="color:var(--coral);display:none;"></p>'
+    + '<button class="pillBtn primary" id="seSubmit" style="width:100%;padding:12px;">Record settlement</button>');
+  document.getElementById('seSubmit').onclick=async ()=>{
+    const err=document.getElementById('seErr');
+    const show=m=>{ err.textContent=m; err.style.display='block'; };
+    const from=Number(document.getElementById('seFrom').value);
+    const to=Number(document.getElementById('seTo').value);
+    const amount=(document.getElementById('seAmount').value||'').trim();
+    if(from===to) return show('A settlement needs two different people.');
+    if(parseMoneyToMinor(amount)===null) return show('Enter a positive amount with at most two decimal places.');
+    const r=await api.expenses.settle(expCircleId,{
+      fromUserId:from, toUserId:to, amount,
+      currency:(document.getElementById('seCurrency').value||'INR').trim(),
+      settledOn:(document.getElementById('seDate').value||'').trim(),
+      note:(document.getElementById('seNote').value||'').trim()
+    }).catch(()=>null);
+    if(!r||!r.ok) return show((r&&r.json&&r.json.error&&r.json.error.message)||'Could not record that settlement.');
+    closeFormSheet(); toast('Settlement recorded'); loadExpenses(true);
+  };
+}
+
+(function wireExpenseUi(){
+  const a=document.getElementById('expAddBtn');    if(a) a.onclick=()=>openExpenseForm();
+  const s=document.getElementById('expSettleBtn'); if(s) s.onclick=()=>openSettlementForm();
+  renderExpenses();
 })();
 
 /* ---------- initial + post-login load ---------- */
