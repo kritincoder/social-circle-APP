@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const multer = require('multer');
 const { pool, hashPassword, validPassword, publicUser, currentUser, createSession, sessionCookie } = require('./auth');
 const { ok, fail } = require('./response');
@@ -57,6 +58,121 @@ const app = express();
 const STARTED_AT = new Date().toISOString();
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
+
+/* ------------------------------------------------------------------
+   RESPONSE COMPRESSION
+
+   Measured before this existed: the application shell is 332 KB and
+   was sent uncompressed on every cold load, because nothing in the
+   stack negotiated an encoding. The whole page is one file, so that
+   332 KB is the entire critical path.
+
+   This compresses the two kinds of response the app actually sends:
+   the HTML shell (served from a cache below) and JSON bodies. Both
+   are fully buffered before they are written, so there is no stream
+   to patch and no chance of a half-compressed response. Already
+   compressed bytes - the images and video under /uploads - are left
+   alone, since gzipping a JPEG costs CPU and saves nothing.
+
+   zlib ships with Node, so this adds no dependency.
+------------------------------------------------------------------ */
+const COMPRESS_MIN_BYTES = 1024;
+function chooseEncoding(request) {
+  const accepted = String(request.headers['accept-encoding'] || '').toLowerCase();
+  if (/\bbr\b/.test(accepted)) return 'br';
+  if (/\bgzip\b/.test(accepted)) return 'gzip';
+  return null;
+}
+function compressSync(buffer, encoding) {
+  return encoding === 'br'
+    ? zlib.brotliCompressSync(buffer, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+          [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buffer.length
+        }
+      })
+    : zlib.gzipSync(buffer, { level: 6 });
+}
+app.use((request, response, next) => {
+  const originalJson = response.json.bind(response);
+  response.json = body => {
+    let text;
+    try { text = JSON.stringify(body); } catch (error) { return originalJson(body); }
+    if (text === undefined) return originalJson(body);
+    const raw = Buffer.from(text, 'utf8');
+    const encoding = raw.length >= COMPRESS_MIN_BYTES ? chooseEncoding(request) : null;
+    if (!encoding) {
+      response.setHeader('Content-Type', 'application/json; charset=utf-8');
+      response.setHeader('Content-Length', raw.length);
+      return response.end(raw);
+    }
+    let packed;
+    try { packed = compressSync(raw, encoding); } catch (error) { packed = null; }
+    if (!packed || packed.length >= raw.length) {
+      response.setHeader('Content-Type', 'application/json; charset=utf-8');
+      response.setHeader('Content-Length', raw.length);
+      return response.end(raw);
+    }
+    response.setHeader('Content-Type', 'application/json; charset=utf-8');
+    response.setHeader('Content-Encoding', encoding);
+    response.setHeader('Vary', 'Accept-Encoding');
+    response.setHeader('Content-Length', packed.length);
+    return response.end(packed);
+  };
+  next();
+});
+
+/* ------------------------------------------------------------------
+   APPLICATION SHELL CACHE
+
+   socialcircle.html was read from disk and re-sent in full for every
+   navigation and every unmatched path. It is one static file for the
+   lifetime of the process, so it is read once, compressed once, and
+   served from memory with a strong ETag. A returning browser gets a
+   304 with no body at all.
+
+   The mtime is checked on each request so `node --watch` development
+   still picks up edits; the check is a single stat, not a read.
+------------------------------------------------------------------ */
+const shellPath = path.join(root, 'socialcircle.html');
+let shellCache = null;
+function loadShell() {
+  const stat = fs.statSync(shellPath);
+  if (shellCache && shellCache.mtimeMs === stat.mtimeMs) return shellCache;
+  const raw = fs.readFileSync(shellPath);
+  const etag = '"' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24) + '"';
+  shellCache = {
+    mtimeMs: stat.mtimeMs,
+    raw,
+    etag,
+    gzip: zlib.gzipSync(raw, { level: 9 }),
+    br: zlib.brotliCompressSync(raw, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 10,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length
+      }
+    })
+  };
+  return shellCache;
+}
+function sendShell(request, response) {
+  let shell;
+  try { shell = loadShell(); } catch (error) { return response.sendFile(shellPath); }
+  response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  response.setHeader('ETag', shell.etag);
+  response.setHeader('Vary', 'Accept-Encoding');
+  // Revalidate every time: the shell is the whole app, so a stale copy would
+  // pin a user to an old build. The ETag makes revalidation a 304, not 332 KB.
+  response.setHeader('Cache-Control', 'no-cache');
+  const known = String(request.headers['if-none-match'] || '');
+  if (known && known.split(/,\s*/).includes(shell.etag)) return response.status(304).end();
+  const encoding = chooseEncoding(request);
+  const body = encoding === 'br' ? shell.br : encoding === 'gzip' ? shell.gzip : shell.raw;
+  if (encoding) response.setHeader('Content-Encoding', encoding);
+  response.setHeader('Content-Length', body.length);
+  if (request.method === 'HEAD') return response.end();
+  return response.end(body);
+}
 // Previously this was express.static(root), which served the whole project
 // directory — including src/*.js and schema.sql — to the public internet. The
 // page loads no local asset other than user uploads, so only the upload
@@ -67,6 +183,11 @@ app.use('/uploads', express.static(storage.root, {
   dotfiles: 'deny',
   // Uploads are user-supplied bytes; never let a browser sniff them into
   // something executable, and never render one as a document on our origin.
+  // Upload keys contain a content hash, so a given URL's bytes never change.
+  // Caching them for a year removes a round trip per avatar on every screen
+  // that lists members; a replaced photo gets a new key and a new URL.
+  maxAge: '365d',
+  immutable: true,
   setHeaders(response) {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Content-Disposition', 'inline');
@@ -1727,8 +1848,427 @@ app.delete('/api/settlements/:settlementId', async (request, response, next) => 
   } catch (error) { next(error); }
 });
 
+
+/* ============================================================
+   SOCIAL CIRCLE WRAPPED
+
+   A recap of one calendar year of the signed-in user's own
+   activity, built entirely from rows the application already
+   records. Every figure below is a COUNT or a SUM over a real
+   table, scoped to request.user.id in SQL - there is no
+   estimation, no extrapolation and no filler. If a category has
+   no rows, it is returned with available:false and a plain
+   explanation, so the client can say "nothing here yet" instead
+   of inventing something.
+
+   Privacy: every query is restricted to the caller's own rows.
+   The one place another person is named is "who you talked to
+   most", which is derived from the caller's own message history
+   and is limited to someone they are actually connected to.
+   Nobody else's recap is reachable from here: there is no user
+   id parameter.
+
+   What the app does NOT record, and therefore what Wrapped will
+   never claim to know, is listed in `untracked` and shown to the
+   user as such.
+   ============================================================ */
+const WRAPPED_UNTRACKED = [
+  'Time spent in the app, which is not measured anywhere.',
+  'Places you visited but never reviewed, saved or planned.',
+  'Photos, because the app stores a profile photo only.'
+];
+
+function wrappedBounds(year) {
+  const from = new Date(Date.UTC(year, 0, 1, 0, 0, 0));
+  const to = new Date(Date.UTC(year + 1, 0, 1, 0, 0, 0));
+  return { from: from.toISOString(), to: to.toISOString() };
+}
+
+app.get('/api/wrapped', requireUser, async (request, response, next) => {
+  try {
+    const now = new Date();
+    const requested = Number(request.query.year);
+    const year = Number.isInteger(requested) && requested >= 2000 && requested <= now.getUTCFullYear()
+      ? requested : now.getUTCFullYear();
+    const { from, to } = wrappedBounds(year);
+    const me = request.user.id;
+    const args = [me, from, to];
+
+    const one = async (text, params = args) => (await pool.query(text, params)).rows[0] || {};
+    const many = async (text, params = args) => (await pool.query(text, params)).rows;
+
+    const [
+      reviews, topPlace, posts, eventsMade, eventsInterested,
+      outingsMade, outingsJoined, votes, directSent, circleSent,
+      calls, newFriends, circlesJoined, expenseRows, reactions,
+      months, topPeer, districts, account
+    ] = await Promise.all([
+      one(`SELECT COUNT(*)::int AS n, COALESCE(ROUND(AVG(rating)::numeric,1),0) AS avg_rating,
+                  COUNT(*) FILTER (WHERE length(btrim(review))>0)::int AS with_words
+             FROM place_ratings WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT pl.name, pl.district, r.rating
+             FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+            WHERE r.user_id=$1 AND r.created_at>=$2 AND r.created_at<$3
+            ORDER BY r.rating DESC, r.created_at ASC LIMIT 1`),
+      one(`SELECT COUNT(*)::int AS n FROM posts WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM events WHERE created_by=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM event_interest
+            WHERE user_id=$1 AND status='interested' AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM outings WHERE created_by=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM outing_participants
+            WHERE user_id=$1 AND rsvp='yes' AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM poll_votes WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM direct_messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n,
+                  COALESCE(SUM(GREATEST(0, EXTRACT(EPOCH FROM (ended_at - created_at))))::bigint,0) AS seconds
+             FROM call_sessions
+            WHERE (caller_id=$1 OR callee_id=$1) AND status='ended' AND ended_at IS NOT NULL
+              AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM connections WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM circle_members WHERE user_id=$1 AND joined_at>=$2 AND joined_at<$3`),
+      many(`SELECT currency, COUNT(*)::int AS n, SUM(amount_minor)::bigint AS total_minor
+              FROM expenses WHERE created_by=$1 AND created_at>=$2 AND created_at<$3
+             GROUP BY currency ORDER BY SUM(amount_minor) DESC`),
+      one(`SELECT COUNT(*)::int AS n FROM content_reactions WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      many(`SELECT to_char(m, 'Mon') AS label, EXTRACT(MONTH FROM m)::int AS month, SUM(c)::int AS n FROM (
+                SELECT date_trunc('month', created_at) m, COUNT(*) c FROM posts WHERE user_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM place_ratings WHERE user_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM direct_messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM outings WHERE created_by=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM poll_votes WHERE user_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+              ) t GROUP BY 1,2 ORDER BY 3 DESC, 2 ASC`),
+      // Who the caller exchanged the most direct messages with, counting both
+      // directions, limited to people they are actually connected to.
+      one(`SELECT u.id, u.display_name, u.username, u.profile_photo_url, COUNT(*)::int AS n
+             FROM direct_messages d
+             JOIN users u ON u.id = CASE WHEN d.sender_id=$1 THEN d.receiver_id ELSE d.sender_id END
+            WHERE (d.sender_id=$1 OR d.receiver_id=$1) AND d.created_at>=$2 AND d.created_at<$3
+              AND u.id IN (SELECT friend_id FROM connections WHERE user_id=$1)
+            GROUP BY u.id, u.display_name, u.username, u.profile_photo_url
+            ORDER BY COUNT(*) DESC, u.id ASC LIMIT 1`),
+      many(`SELECT district, COUNT(*)::int AS n FROM (
+                SELECT pl.district FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+                 WHERE r.user_id=$1 AND r.created_at>=$2 AND r.created_at<$3 AND pl.district IS NOT NULL
+                UNION ALL
+                SELECT e.district FROM event_interest ei JOIN events e ON e.id=ei.event_id
+                 WHERE ei.user_id=$1 AND ei.created_at>=$2 AND ei.created_at<$3 AND e.district IS NOT NULL
+              ) d WHERE district <> '' GROUP BY district ORDER BY 2 DESC, 1 ASC LIMIT 3`),
+      one(`SELECT created_at FROM users WHERE id=$1`, [me])
+    ]);
+
+    const joinedAt = account.created_at ? new Date(account.created_at) : null;
+    const joinedThisYear = !!joinedAt && joinedAt >= new Date(from) && joinedAt < new Date(to);
+    const messagesSent = (directSent.n || 0) + (circleSent.n || 0);
+    const callSeconds = Number(calls.seconds || 0);
+
+    const slide = (id, available, title, value, detail, extra = {}) =>
+      ({ id, available, title, value, detail, ...extra });
+
+    const slides = [
+      slide('places', (reviews.n || 0) > 0, 'Places you wrote about',
+        reviews.n || 0,
+        (reviews.n || 0) === 0
+          ? 'You have not reviewed a place yet. Reviews are what your circle sees first.'
+          : `${reviews.with_words || 0} of them with something written, averaging ${reviews.avg_rating} stars.`,
+        { topPlace: topPlace.name ? { name: topPlace.name, district: topPlace.district, rating: topPlace.rating } : null }),
+      slide('people', messagesSent > 0, 'Messages you sent',
+        messagesSent,
+        messagesSent === 0
+          ? 'No messages sent yet this year.'
+          : `${directSent.n || 0} one to one, ${circleSent.n || 0} in your groups.`,
+        { topPeer: topPeer.id ? { id: topPeer.id, name: topPeer.display_name || topPeer.username, count: topPeer.n, photo: topPeer.profile_photo_url } : null }),
+      slide('plans', (outingsMade.n || 0) + (outingsJoined.n || 0) > 0, 'Plans you were part of',
+        (outingsMade.n || 0) + (outingsJoined.n || 0),
+        (outingsMade.n || 0) + (outingsJoined.n || 0) === 0
+          ? 'No group plans yet. Plan Together is where they start.'
+          : `${outingsMade.n || 0} you started, ${outingsJoined.n || 0} you said yes to, and ${votes.n || 0} ${(votes.n || 0) === 1 ? 'vote' : 'votes'} cast.`),
+      slide('events', (eventsInterested.n || 0) + (eventsMade.n || 0) > 0, 'Events on your list',
+        (eventsInterested.n || 0) + (eventsMade.n || 0),
+        (eventsInterested.n || 0) + (eventsMade.n || 0) === 0
+          ? 'You have not marked interest in an event yet.'
+          : `${eventsInterested.n || 0} you were interested in, ${eventsMade.n || 0} you posted yourself.`),
+      slide('calls', (calls.n || 0) > 0, 'Calls that connected',
+        calls.n || 0,
+        (calls.n || 0) === 0
+          ? 'No completed calls this year.'
+          : `About ${Math.max(1, Math.round(callSeconds / 60))} ${Math.round(callSeconds / 60) === 1 ? 'minute' : 'minutes'} in total.`),
+      slide('circle', (newFriends.n || 0) + (circlesJoined.n || 0) > 0, 'Your circle grew',
+        newFriends.n || 0,
+        (newFriends.n || 0) === 0 && (circlesJoined.n || 0) === 0
+          ? 'No new connections this year.'
+          : `${newFriends.n || 0} new ${(newFriends.n || 0) === 1 ? 'connection' : 'connections'}, and ${circlesJoined.n || 0} ${(circlesJoined.n || 0) === 1 ? 'group' : 'groups'} joined.`),
+      slide('district', districts.length > 0, 'Where you spent your attention',
+        districts.length ? districts[0].district : null,
+        districts.length
+          ? `Ahead of ${districts.slice(1).map(d => d.district).join(' and ') || 'everywhere else'}.`
+          : 'Not enough district activity to call one yet.',
+        { districts }),
+      slide('month', months.length > 0, 'Your busiest month',
+        months.length ? months[0].label : null,
+        months.length ? `${months[0].n} things logged.` : 'Nothing logged yet this year.',
+        { months }),
+      slide('expenses', expenseRows.length > 0, 'Expenses you recorded',
+        expenseRows.reduce((sum, row) => sum + Number(row.n), 0),
+        expenseRows.length
+          ? expenseRows.map(row => `${row.currency} ${(Number(row.total_minor) / 100).toFixed(2)}`).join(' and ') + ' tracked, not moved.'
+          : 'No expenses recorded this year.',
+        { byCurrency: expenseRows.map(row => ({ currency: row.currency, count: Number(row.n), totalMinor: Number(row.total_minor) })) }),
+      slide('posts', (posts.n || 0) + (reactions.n || 0) > 0, 'Posts and reactions',
+        (posts.n || 0),
+        (posts.n || 0) === 0 && (reactions.n || 0) === 0
+          ? 'Nothing posted yet.'
+          : `${posts.n || 0} ${(posts.n || 0) === 1 ? 'post' : 'posts'}, and you reacted ${reactions.n || 0} ${(reactions.n || 0) === 1 ? 'time' : 'times'}.`)
+    ];
+
+    const withData = slides.filter(s => s.available).length;
+    return ok(response, {
+      year,
+      from,
+      to,
+      joinedAt: joinedAt ? joinedAt.toISOString() : null,
+      // An account opened partway through the year has a shorter year than the
+      // calendar does. Saying so is the difference between a recap and a lie.
+      partialYear: joinedThisYear,
+      slidesWithData: withData,
+      // The recap is not worth opening on an empty account, and the client is
+      // told that explicitly rather than having to guess from empty counters.
+      hasEnough: withData >= 2,
+      availableYears: joinedAt
+        ? Array.from({ length: now.getUTCFullYear() - joinedAt.getUTCFullYear() + 1 },
+            (_v, index) => joinedAt.getUTCFullYear() + index)
+        : [year],
+      untracked: WRAPPED_UNTRACKED,
+      slides
+    });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   SURPRISE ME
+
+   One recommendation at a time, assembled from rows that
+   already exist:
+     - places    seeded Delhi-NCR locations plus anything a
+                 member has rated, with the caller's circle's
+                 own ratings attached
+     - events    real upcoming events posted by real members
+     - outings   plans the caller's own circles are making
+     - shortlist something the caller saved and never acted on
+
+   Three rules this endpoint follows, because the alternative is
+   the kind of invention that makes a discovery feature
+   worthless:
+
+   1. Nothing is generated. A candidate is a row or it does not
+      appear. There are no synthesised venues, no invented
+      ratings, no made-up opening hours, and no "popular with
+      people like you" claims that nothing supports.
+   2. The reason is derived, and it is shown. Every suggestion
+      carries `why`, built from the same values that scored it,
+      so the user can see exactly what it is based on - and when
+      the only reason is "this is in your district and you have
+      not seen it", it says that instead of dressing it up.
+   3. Ratings are labelled by who gave them. A rating from the
+      caller's circle is described as such; an app-wide average
+      is described as such; a place with no ratings says so.
+
+   Coordinates come from the stored row and are used to build a
+   map link. No geocoding service is called, so a place without
+   coordinates simply has no map action rather than a wrong pin.
+   ============================================================ */
+
+function surpriseWhen(startsAt) {
+  const when = new Date(startsAt);
+  if (Number.isNaN(when.getTime())) return null;
+  const days = Math.round((when - new Date()) / 86400000);
+  if (days <= 0) return 'today';
+  if (days === 1) return 'tomorrow';
+  if (days <= 7) return `in ${days} days`;
+  return when.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+app.get('/api/surprise', requireUser, async (request, response, next) => {
+  try {
+    const me = request.user.id;
+    const district = input(request.query.district) || request.user.district || '';
+    const exclude = String(request.query.exclude || '')
+      .split(',').map(v => v.trim()).filter(Boolean).slice(0, 40);
+
+    const [places, events, outings, saved, districtRows] = await Promise.all([
+      pool.query(
+        `SELECT pl.id, pl.name, pl.address, pl.district, pl.category, pl.latitude, pl.longitude,
+                (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1)::int AS circle_reviews,
+                (SELECT ROUND(AVG(r.rating)::numeric,1) FROM place_ratings r WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1) AS circle_rating,
+                (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id=pl.id)::int AS total_reviews,
+                (SELECT ROUND(AVG(r.rating)::numeric,1) FROM place_ratings r WHERE r.place_id=pl.id) AS overall_rating,
+                (SELECT u.display_name FROM place_ratings r JOIN users u ON u.id=r.user_id
+                  WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1
+                  ORDER BY r.rating DESC, r.created_at DESC LIMIT 1) AS circle_voice,
+                (SELECT r.review FROM place_ratings r
+                  WHERE r.place_id=pl.id AND r.user_id IN ${CIRCLE_SQL} AND r.user_id<>$1
+                    AND length(btrim(r.review))>0
+                  ORDER BY r.rating DESC, r.created_at DESC LIMIT 1) AS circle_quote
+           FROM places pl
+          WHERE ($2='' OR pl.district=$2)
+            AND NOT EXISTS (SELECT 1 FROM place_ratings r WHERE r.place_id=pl.id AND r.user_id=$1)
+          LIMIT 120`, [me, district]),
+      pool.query(
+        `SELECT e.id, e.title, e.description, e.category, e.district, e.venue,
+                e.starts_at, e.latitude, e.longitude, u.display_name AS author_name,
+                (SELECT COUNT(*) FROM event_interest i WHERE i.event_id=e.id
+                   AND i.user_id IN ${CIRCLE_SQL} AND i.user_id<>$1)::int AS circle_interest
+           FROM events e JOIN users u ON u.id=e.created_by
+          WHERE COALESCE(e.ends_at, e.starts_at) >= NOW()
+            AND ($2='' OR e.district=$2)
+            AND NOT EXISTS (SELECT 1 FROM event_interest i WHERE i.event_id=e.id AND i.user_id=$1)
+          ORDER BY e.starts_at ASC LIMIT 60`, [me, district]),
+      pool.query(
+        `SELECT o.id, o.title, o.description, o.proposed_date, o.district, c.name AS circle_name,
+                (SELECT COUNT(*) FROM outing_participants p WHERE p.outing_id=o.id AND p.rsvp='yes')::int AS yes_count
+           FROM outings o
+           JOIN circles c ON c.id=o.circle_id
+          WHERE o.circle_id IN (SELECT circle_id FROM circle_members WHERE user_id=$1)
+            AND o.status <> 'cancelled'
+            AND (o.proposed_date IS NULL OR o.proposed_date >= CURRENT_DATE)
+            AND NOT EXISTS (SELECT 1 FROM outing_participants p WHERE p.outing_id=o.id AND p.user_id=$1 AND p.rsvp='yes')
+          ORDER BY o.proposed_date NULLS LAST LIMIT 30`, [me]),
+      pool.query(
+        `SELECT c.item_id, c.item_type, pl.name, pl.address, pl.district, pl.category, pl.latitude, pl.longitude
+           FROM content_reactions c
+           LEFT JOIN places pl ON pl.id = c.item_id AND c.item_type='place'
+          WHERE c.user_id=$1 AND c.reaction='like' AND c.item_type='place'
+          ORDER BY c.created_at DESC LIMIT 30`, [me]),
+      pool.query(`SELECT DISTINCT district FROM places WHERE district IS NOT NULL AND district <> '' ORDER BY district`)
+    ]);
+
+    const candidates = [];
+
+    // An event your circle is already interested in is the strongest signal the
+    // app genuinely has, so it scores highest - but only because that interest
+    // is a real count of real rows.
+    events.rows.forEach(row => {
+      const when = surpriseWhen(row.starts_at);
+      const reasons = [];
+      if (row.circle_interest > 0) reasons.push(`${row.circle_interest} ${row.circle_interest === 1 ? 'person' : 'people'} in your circle marked interest`);
+      if (when) reasons.push(`it is ${when}`);
+      reasons.push(`posted by ${row.author_name}`);
+      candidates.push({
+        kind: 'event', key: 'event:' + row.id, id: String(row.id),
+        title: row.title, subtitle: [row.venue, row.district].filter(Boolean).join(' · '),
+        body: row.description || '',
+        facts: [row.category, when ? 'Starts ' + when : null, row.district].filter(Boolean),
+        why: reasons, score: 60 + Math.min(row.circle_interest, 5) * 8,
+        lat: row.latitude, lng: row.longitude,
+        startsAt: row.starts_at,
+        source: `A real event posted inside Social Circle by ${row.author_name}.`
+      });
+    });
+
+    outings.rows.forEach(row => {
+      candidates.push({
+        kind: 'outing', key: 'outing:' + row.id, id: String(row.id),
+        title: row.title, subtitle: row.circle_name + (row.district ? ' · ' + row.district : ''),
+        body: row.description || '',
+        facts: [row.proposed_date ? 'Proposed for ' + new Date(row.proposed_date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : 'No date set',
+                `${row.yes_count} said yes`].filter(Boolean),
+        why: [`your circle ${row.circle_name} is planning this`, row.yes_count > 0 ? `${row.yes_count} already said yes` : 'nobody has committed yet, so your vote counts'],
+        score: 55 + Math.min(row.yes_count, 4) * 6,
+        lat: null, lng: null,
+        source: 'A plan one of your own circles created.'
+      });
+    });
+
+    places.rows.forEach(row => {
+      const reasons = [];
+      let score = 20;
+      if (row.circle_reviews > 0) {
+        reasons.push(`${row.circle_reviews} ${row.circle_reviews === 1 ? 'person' : 'people'} in your circle rated it ${row.circle_rating}/5`);
+        score = 50 + Math.min(row.circle_reviews, 5) * 7;
+      } else if (row.total_reviews > 0) {
+        reasons.push(`${row.total_reviews} ${row.total_reviews === 1 ? 'member' : 'members'} rated it ${row.overall_rating}/5 across the app`);
+        score = 32 + Math.min(row.total_reviews, 6) * 3;
+      } else {
+        // The honest version of "we have nothing on this".
+        reasons.push('nobody here has reviewed it yet, so you would be first');
+      }
+      if (row.district) reasons.push(`it is in ${row.district}`);
+      candidates.push({
+        kind: 'place', key: 'place:' + row.id, id: row.id,
+        title: row.name, subtitle: [row.address, row.district].filter(Boolean).join(' · '),
+        body: row.circle_quote || '',
+        quoteBy: row.circle_quote ? row.circle_voice : null,
+        facts: [row.category, row.district,
+                row.circle_reviews > 0 ? `${row.circle_rating}/5 from your circle`
+                  : row.total_reviews > 0 ? `${row.overall_rating}/5 app-wide`
+                  : 'No ratings yet'].filter(Boolean),
+        why: reasons, score,
+        lat: row.latitude, lng: row.longitude,
+        source: row.circle_reviews > 0
+          ? 'Rated by people you are connected to.'
+          : row.total_reviews > 0
+            ? 'Rated by Social Circle members. No external ratings are used.'
+            : 'A real location in the place catalogue. It carries no rating because nobody has written one.'
+      });
+    });
+
+    saved.rows.forEach(row => {
+      if (!row.name) return;
+      candidates.push({
+        kind: 'saved', key: 'saved:' + row.item_id, id: row.item_id,
+        title: row.name, subtitle: [row.address, row.district].filter(Boolean).join(' · '),
+        body: '', facts: [row.category, row.district, 'On your shortlist'].filter(Boolean),
+        why: ['you saved this and have not been back to it'],
+        score: 44, lat: row.latitude, lng: row.longitude,
+        source: 'Something you shortlisted yourself.'
+      });
+    });
+
+    const pool_ = candidates.filter(c => !exclude.includes(c.key));
+    if (!pool_.length) {
+      // The fallback is a real state, not an error: say what ran out and what
+      // would widen it, rather than returning something invented.
+      return ok(response, {
+        suggestion: null,
+        district: district || null,
+        districts: districtRows.rows.map(r => r.district),
+        exhausted: candidates.length > 0,
+        reason: candidates.length > 0
+          ? 'You have seen everything we have for this district in this session. Try another district, or come back once there are new events and reviews.'
+          : district
+            ? `Nothing is recorded in ${district} yet - no upcoming events, and no places left that you have not already rated.`
+            : 'There is nothing to suggest yet. Once members post events and review places, suggestions appear here.'
+      });
+    }
+
+    // Weighted pick among the strongest handful, so repeated presses give
+    // variety without ever dropping to a candidate the data does not support.
+    pool_.sort((a, b) => b.score - a.score);
+    const top = pool_.slice(0, Math.min(8, pool_.length));
+    const weight = top.reduce((sum, c) => sum + c.score, 0);
+    let roll = Math.random() * weight;
+    let picked = top[top.length - 1];
+    for (const c of top) { roll -= c.score; if (roll <= 0) { picked = c; break; } }
+
+    return ok(response, {
+      suggestion: {
+        ...picked,
+        mapUrl: picked.lat != null && picked.lng != null
+          ? `https://www.google.com/maps/search/?api=1&query=${picked.lat},${picked.lng}`
+          : null
+      },
+      district: district || null,
+      districts: districtRows.rows.map(r => r.district),
+      remaining: pool_.length - 1,
+      exhausted: false
+    });
+  } catch (error) { next(error); }
+});
+
 app.get('/react', (_request, response) => response.sendFile(path.join(clientDist, 'index.html')));
-app.get('*', (_request, response) => response.sendFile(path.join(root, 'socialcircle.html')));
+app.get('*', (request, response) => sendShell(request, response));
 
 
 /* ============================================================
