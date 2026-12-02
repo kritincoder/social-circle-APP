@@ -408,6 +408,21 @@ app.get('/api/messages/:userId', async (request, response, next) => { try { cons
 app.post('/api/messages/:userId', async (request, response, next) => { try { const friendId = Number(request.params.userId); const content = input(request.body.content); if (!(await hasConnection(request.user.id, friendId))) return fail(response, 403, 'You can message accepted friends only.'); if (!content) return fail(response, 400, 'Message is required.'); const message = (await pool.query('INSERT INTO direct_messages(sender_id,receiver_id,content) VALUES($1,$2,$3) RETURNING *', [request.user.id, friendId, content])).rows[0]; notifyUser(friendId,'message:new',{message}); return ok(response, { message }, 201); } catch (error) { next(error); } });
 
 app.get('/api/notifications', async (request, response, next) => { try { const notifications = (await pool.query("SELECT n.*,u.display_name AS actor_name FROM notifications n LEFT JOIN users u ON u.id=n.actor_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 50", [request.user.id])).rows; return ok(response, { notifications }); } catch (error) { next(error); } });
+/* Mark this user's notifications as read.
+
+   Opening the drawer used to hide the dot in the browser and nothing more -
+   read_at was never set, so the very next poll or realtime event read the same
+   unread rows and the dot came straight back. That is the "I cleared it and it
+   is still there" behaviour. The state now lives where it belongs, in the
+   database, so it survives a reload and agrees across devices. */
+app.post('/api/notifications/read', requireUser, async (request, response, next) => {
+  try {
+    const result = await pool.query(
+      'UPDATE notifications SET read_at = NOW() WHERE user_id = $1 AND read_at IS NULL',
+      [request.user.id]);
+    return ok(response, { marked: result.rowCount });
+  } catch (error) { next(error); }
+});
 app.get('/api/feed', async (request, response, next) => { try { const feed = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p JOIN users u ON u.id=p.user_id LEFT JOIN places pl ON pl.id=p.place_id WHERE p.user_id=$1 OR p.user_id IN (SELECT friend_id FROM connections WHERE user_id=$1) ORDER BY p.created_at DESC LIMIT 50`, [request.user.id])).rows; return ok(response, { feed }); } catch (error) { next(error); } });
 app.post('/api/posts', async (request, response, next) => { try { const content = input(request.body.content); if (!content) return fail(response, 400, 'Post content is required.'); const place = request.body.place || (request.body.placeId ? { id: request.body.placeId, name: request.body.placeName, lat: request.body.lat, lng: request.body.lng } : null); let placeId = null; try { placeId = await ensurePlace(place); } catch (placeError) { console.warn('Place upsert failed; posting without a place:', placeError.message); placeId = null; } const post = (await pool.query('INSERT INTO posts(user_id,content,place_id) VALUES($1,$2,$3) RETURNING *', [request.user.id, content, placeId])).rows[0]; const rating = Number(request.body.rating); if (placeId && Number.isInteger(rating) && rating >= 1 && rating <= 5) { await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW()', [placeId, request.user.id, rating, content]).catch(ratingError => console.warn('Rating save skipped:', ratingError.message)); } const enriched = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p LEFT JOIN places pl ON pl.id=p.place_id JOIN users u ON u.id=p.user_id WHERE p.id=$1`, [post.id])).rows[0]; return ok(response, { post: enriched }, 201); } catch (error) { next(error); } });
 app.post('/api/places/:placeId/rating', async (request, response, next) => { try { const rating = Number(request.body.rating); if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(response, 400, 'Rating must be an integer from 1 to 5.'); const row = (await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW() RETURNING *', [request.params.placeId, request.user.id, rating, input(request.body.review)])).rows[0]; return ok(response, { rating: row }); } catch (error) { next(error); } });
@@ -2190,6 +2205,10 @@ app.get('/api/surprise', requireUser, async (request, response, next) => {
   try {
     const me = request.user.id;
     const district = input(request.query.district) || request.user.district || '';
+    // The kind filter matches the cuisine the operator typed. It is a plain
+    // substring match so "Cafe" finds "Cafe" and "Cafe / Bakery"; an unknown
+    // or empty kind filters nothing rather than emptying the list.
+    const kind = input(request.query.kind);
 
     const districts = (await pool.query(
       `SELECT DISTINCT district FROM partner_venues WHERE is_active AND district <> '' ORDER BY district`
@@ -2200,8 +2219,9 @@ app.get('/api/surprise', requireUser, async (request, response, next) => {
       `SELECT p.*, (s.user_id IS NOT NULL) AS seen
          FROM partner_venues p
          LEFT JOIN partner_seen s ON s.venue_id = p.id AND s.user_id = $1
-        WHERE p.is_active AND ($2 = '' OR p.district = $2)`,
-      [me, district]
+        WHERE p.is_active AND ($2 = '' OR p.district = $2)
+          AND ($3 = '' OR p.cuisine ILIKE '%' || $3 || '%')`,
+      [me, district, kind]
     )).rows;
 
     const unseen = scope.filter(row => !row.seen);
@@ -2210,9 +2230,11 @@ app.get('/api/surprise', requireUser, async (request, response, next) => {
       return ok(response, {
         suggestion: null, district: district || null, districts,
         exhausted: false, partnersOnly: true,
-        reason: district
-          ? `No partner restaurants are onboarded in ${district} yet. Suggestions here come only from restaurants we have partnered with, so there is nothing to show until one is added.`
-          : 'No partner restaurants are onboarded yet. Suggestions here come only from restaurants we have partnered with.'
+        reason: kind
+          ? `Nothing tagged "${kind}"${district ? ' in ' + district : ''} yet. Suggestions here come only from restaurants we have partnered with.`
+          : district
+            ? `No partner restaurants are onboarded in ${district} yet. Suggestions here come only from restaurants we have partnered with, so there is nothing to show until one is added.`
+            : 'No partner restaurants are onboarded yet. Suggestions here come only from restaurants we have partnered with.'
       });
     }
     if (!unseen.length) {
@@ -2333,10 +2355,18 @@ app.post('/api/admin/partners', requireAdmin, async (request, response, next) =>
     const data = partnerBody(request.body);
     if (!data.name) return fail(response, 400, 'A restaurant name is required.');
     if (!data.district) return fail(response, 400, 'A district is required, or the restaurant can never be suggested.');
-    const row = (await pool.query(
-      `INSERT INTO partner_venues(name,address,district,cuisine,latitude,longitude,created_by)
-       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-      [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, request.user.id])).rows[0];
+    let row;
+    try {
+      row = (await pool.query(
+        `INSERT INTO partner_venues(name,address,district,cuisine,latitude,longitude,created_by)
+         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, request.user.id])).rows[0];
+    } catch (error) {
+      // A duplicate would be shown to members as the same suggestion twice.
+      if (error && error.code === '23505')
+        return fail(response, 409, `${data.name} is already onboarded in ${data.district}. Edit the existing one instead of adding it again.`);
+      throw error;
+    }
     return ok(response, { partner: row }, 201);
   } catch (error) { next(error); }
 });
@@ -2399,6 +2429,358 @@ async function bootstrapAdmin() {
   } catch (error) { console.error('Could not apply ADMIN_EMAIL:', error.message); }
 }
 
+
+/* ============================================================
+   POINTS
+
+   Earned by contributing something real. Every figure below is a
+   COUNT over a table the application already writes, scoped to
+   the signed-in user - there is no separate balance to drift out
+   of step with reality, and nothing is granted by hand.
+
+   Written reviews are worth the most because they are the thing
+   the app exists to collect, and the one a member has to make an
+   effort to produce.
+
+   The reward itself is deliberately NOT described here. The
+   client shows a balance and progress towards the next tier and
+   nothing else, because what the tier unlocks is a commercial
+   decision that has not been made yet. Naming a reward the
+   business has not agreed to would be a promise the app cannot
+   keep.
+   ============================================================ */
+const POINT_RULES = [
+  { key: 'review_written', label: 'Review with something written', points: 500 },
+  { key: 'rating_only',    label: 'Rating without a review',       points: 100 },
+  { key: 'option_added',   label: 'Suggestion added to a plan',    points: 150 },
+  { key: 'event_posted',   label: 'Event you posted',               points: 300 },
+  { key: 'plan_created',   label: 'Plan you started',               points: 200 },
+  { key: 'plan_joined',    label: 'Plan you said yes to',           points: 75 },
+  { key: 'post_written',   label: 'Post you wrote',                 points: 50 }
+];
+/* The tier is set by the operator in the admin dashboard, globally, and read
+   here. It is not a constant any more, and it is not per member. */
+const POINTS_TIER_DEFAULT = 15000;
+async function pointsTier() {
+  try {
+    const row = (await pool.query("SELECT value FROM app_settings WHERE key='points_tier'")).rows[0];
+    const n = row ? Number(row.value) : NaN;
+    return Number.isInteger(n) && n > 0 ? n : POINTS_TIER_DEFAULT;
+  } catch (error) { return POINTS_TIER_DEFAULT; }
+}
+
+app.get('/api/points', requireUser, async (request, response, next) => {
+  try {
+    const me = request.user.id;
+    const counts = (await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM place_ratings WHERE user_id=$1 AND length(btrim(review))>0)::int AS review_written,
+         (SELECT COUNT(*) FROM place_ratings WHERE user_id=$1 AND length(btrim(review))=0)::int AS rating_only,
+         (SELECT COUNT(*) FROM outing_options WHERE added_by=$1)::int AS option_added,
+         (SELECT COUNT(*) FROM events WHERE created_by=$1)::int AS event_posted,
+         (SELECT COUNT(*) FROM outings WHERE created_by=$1)::int AS plan_created,
+         (SELECT COUNT(*) FROM outing_participants WHERE user_id=$1 AND rsvp='yes')::int AS plan_joined,
+         (SELECT COUNT(*) FROM posts WHERE user_id=$1)::int AS post_written`, [me])).rows[0] || {};
+
+    const lines = POINT_RULES.map(rule => ({
+      key: rule.key,
+      label: rule.label,
+      each: rule.points,
+      count: Number(counts[rule.key] || 0),
+      points: Number(counts[rule.key] || 0) * rule.points
+    })).filter(line => line.count > 0);
+
+    const total = lines.reduce((sum, line) => sum + line.points, 0);
+    const tier = await pointsTier();
+    const earnedTiers = Math.floor(total / tier);
+    const towardsNext = total % tier;
+
+    return ok(response, {
+      total,
+      tierSize: tier,
+      tiersEarned: earnedTiers,
+      towardsNext,
+      remaining: tier - towardsNext,
+      progress: Math.round((towardsNext / tier) * 100),
+      lines,
+      // What earns points is stated; what the tier is worth is not, because
+      // that has not been decided.
+      rules: POINT_RULES.map(rule => ({ label: rule.label, points: rule.points })),
+      note: 'Points come from what you contribute — reviews count for the most. Rewards are being worked out.'
+    });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   OPERATOR DASHBOARD
+
+   What the operator needs to run the business, and deliberately
+   nothing more.
+
+   The rule this follows, because it was asked for explicitly:
+   the operator does NOT look at what any individual member is
+   doing. Every figure below is an aggregate - a count, a sum, an
+   average over everyone - or it is about a partner venue, which
+   is a business relationship rather than a person. There is no
+   route here that returns one member's activity, no member list,
+   no way to read anyone's messages, reviews-by-name, or location.
+   That is a product decision, and it is enforced by there being
+   no query that could answer those questions.
+   ============================================================ */
+app.get('/api/admin/overview', requireAdmin, async (request, response, next) => {
+  try {
+    const [venues, ads, reviews, members, content, districts, recent] = await Promise.all([
+      pool.query(`SELECT COUNT(*)::int AS total,
+                         COUNT(*) FILTER (WHERE is_active)::int AS active,
+                         COUNT(*) FILTER (WHERE tier='advertisement')::int AS advertising
+                    FROM partner_venues`),
+      pool.query(`SELECT COALESCE(SUM(monthly_minor),0)::bigint AS monthly_minor, currency,
+                         COUNT(*)::int AS n
+                    FROM partner_venues
+                   WHERE tier='advertisement' AND billing_status='active'
+                   GROUP BY currency`),
+      // Review volume, app-wide. No author, no text, no venue breakdown by person.
+      pool.query(`SELECT COUNT(*)::int AS total,
+                         COUNT(*) FILTER (WHERE length(btrim(review))>0)::int AS written,
+                         COALESCE(ROUND(AVG(rating)::numeric,2),0) AS avg_rating,
+                         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')::int AS last_30
+                    FROM place_ratings`),
+      pool.query(`SELECT COUNT(*)::int AS total,
+                         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')::int AS joined_30
+                    FROM users WHERE is_admin = FALSE`),
+      pool.query(`SELECT
+                    (SELECT COUNT(*) FROM events WHERE COALESCE(ends_at,starts_at) >= NOW())::int AS upcoming_events,
+                    (SELECT COUNT(*) FROM outings WHERE status <> 'cancelled')::int AS plans,
+                    (SELECT COUNT(*) FROM circles)::int AS groups,
+                    (SELECT COUNT(*) FROM places)::int AS places`),
+      // Where the partners are, and how much review activity each district sees.
+      pool.query(`SELECT p.district,
+                         COUNT(*)::int AS partners,
+                         COUNT(*) FILTER (WHERE p.tier='advertisement')::int AS advertising,
+                         (SELECT COUNT(*) FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+                           WHERE pl.district = p.district)::int AS reviews
+                    FROM partner_venues p
+                   WHERE p.district <> ''
+                   GROUP BY p.district ORDER BY COUNT(*) DESC`),
+      // How often each partner has been surfaced. A venue metric, not a person.
+      pool.query(`SELECT p.id, p.name, p.district, p.tier, p.is_active,
+                         (SELECT COUNT(*) FROM partner_seen s WHERE s.venue_id=p.id)::int AS impressions
+                    FROM partner_venues p
+                   ORDER BY (SELECT COUNT(*) FROM partner_seen s WHERE s.venue_id=p.id) DESC
+                   LIMIT 10`)
+    ]);
+
+    const settings = (await pool.query('SELECT key, value FROM app_settings')).rows
+      .reduce((acc, row) => { acc[row.key] = row.value; return acc; }, {});
+
+    return ok(response, {
+      venues: venues.rows[0],
+      adRevenue: ads.rows.map(r => ({ currency: r.currency, monthlyMinor: Number(r.monthly_minor), count: r.n })),
+      reviews: reviews.rows[0],
+      members: members.rows[0],
+      content: content.rows[0],
+      districts: districts.rows,
+      topPartners: recent.rows,
+      settings,
+      privacyNote: 'Everything here is an aggregate or a partner record. No individual member activity, messages, reviews or location is readable from this dashboard, by design.'
+    });
+  } catch (error) { next(error); }
+});
+
+/* The global levers. Changing one changes the app for everyone; it cannot
+   target a member, because the table has no member column. */
+const EDITABLE_SETTINGS = {
+  points_tier: { label: 'Points needed for a reward tier', type: 'int', min: 100, max: 1000000 },
+  points_tier_label: { label: 'What a tier is called', type: 'text', max: 60 }
+};
+app.get('/api/admin/settings', requireAdmin, async (_request, response, next) => {
+  try {
+    const rows = (await pool.query('SELECT key, value, updated_at FROM app_settings ORDER BY key')).rows;
+    return ok(response, {
+      settings: rows,
+      editable: Object.entries(EDITABLE_SETTINGS).map(([key, meta]) => ({ key, ...meta }))
+    });
+  } catch (error) { next(error); }
+});
+app.patch('/api/admin/settings/:key', requireAdmin, async (request, response, next) => {
+  try {
+    const key = String(request.params.key);
+    const meta = EDITABLE_SETTINGS[key];
+    if (!meta) return fail(response, 400, 'That is not a setting this app has.');
+    let value = input(request.body.value);
+    if (meta.type === 'int') {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < meta.min || n > meta.max)
+        return fail(response, 400, `${meta.label} must be a whole number between ${meta.min} and ${meta.max}.`);
+      value = String(n);
+    } else {
+      if (!value) return fail(response, 400, `${meta.label} cannot be empty.`);
+      value = value.slice(0, meta.max || 200);
+    }
+    const row = (await pool.query(
+      `INSERT INTO app_settings(key,value,updated_by,updated_at) VALUES($1,$2,$3,NOW())
+       ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by, updated_at=NOW()
+       RETURNING *`, [key, value, request.user.id])).rows[0];
+    return ok(response, { setting: row });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   REAL PLACE PHOTOGRAPHS AND REAL AREA NAMES
+
+   Until now every place card showed a photograph from a stock
+   service, seeded by the place id. It looked like a photo of that
+   cafe. It was a photograph of something else entirely. That is
+   the fabrication this endpoint removes.
+
+   How it works now:
+     - A photo is fetched from Google Places, server-side, using a
+       key that stays on the server. The photo reference and the
+       area are cached on the place row, so each place is looked
+       up once rather than on every page view.
+     - If there is no key configured, or Google has no photo for
+       that place, the response is a 404 and the interface draws a
+       lettered placeholder. An honest blank beats a convincing
+       lie.
+     - Nothing is ever generated, substituted or seeded. A place
+       either has its own photograph or it has none.
+
+   The same lookup fills `area` and `region` - the neighbourhood
+   and the state - so a pin can say "Hauz Khas Village, Delhi"
+   instead of "28.5540, 77.1946". Coordinates are what a computer
+   needs; a person needs a place name.
+
+   NOT VERIFIED AGAINST GOOGLE: this sandbox cannot reach
+   maps.googleapis.com, so the request shape here is written to
+   Google's documented API but has not been exercised against it.
+   The caching, the fallback and the 404 path are tested; the
+   live call is not.
+   ============================================================ */
+const PLACES_KEY = process.env.GOOGLE_PLACES_KEY || process.env.GOOGLE_MAPS_SERVER_KEY || '';
+const PHOTO_TTL_DAYS = 30;
+
+async function googleJson(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error('lookup failed: ' + res.status);
+  return res.json();
+}
+
+// Ask Google what it knows about this place, once, and remember the answer.
+async function lookupPlace(row) {
+  if (!PLACES_KEY) return row;
+  const fresh = row.lookup_at && (Date.now() - new Date(row.lookup_at).getTime()) < PHOTO_TTL_DAYS * 86400000;
+  if (fresh) return row;
+  const query = [row.name, row.address, row.district].filter(Boolean).join(', ');
+  try {
+    const find = await googleJson(
+      'https://maps.googleapis.com/maps/api/place/findplacefromtext/json'
+      + '?input=' + encodeURIComponent(query)
+      + '&inputtype=textquery&fields=place_id'
+      + (Number.isFinite(Number(row.latitude)) && Number.isFinite(Number(row.longitude))
+          ? `&locationbias=point:${row.latitude},${row.longitude}` : '')
+      + '&key=' + encodeURIComponent(PLACES_KEY));
+    const placeId = find && find.candidates && find.candidates[0] && find.candidates[0].place_id;
+    let photoRef = null, attribution = null, area = null, region = null;
+    if (placeId) {
+      const details = await googleJson(
+        'https://maps.googleapis.com/maps/api/place/details/json'
+        + '?place_id=' + encodeURIComponent(placeId)
+        + '&fields=photos,address_components,vicinity'
+        + '&key=' + encodeURIComponent(PLACES_KEY));
+      const result = details && details.result;
+      if (result) {
+        const photo = result.photos && result.photos[0];
+        if (photo) {
+          photoRef = photo.photo_reference || null;
+          attribution = (photo.html_attributions && photo.html_attributions[0]) || null;
+        }
+        const components = result.address_components || [];
+        const pick = type => {
+          const hit = components.find(c => (c.types || []).includes(type));
+          return hit ? hit.long_name : null;
+        };
+        area = pick('sublocality_level_1') || pick('sublocality') || pick('neighborhood') || result.vicinity || null;
+        region = pick('administrative_area_level_1') || null;
+      }
+    }
+    const updated = (await pool.query(
+      `UPDATE places SET photo_ref = COALESCE($2, photo_ref),
+                         photo_attribution = COALESCE($3, photo_attribution),
+                         area = COALESCE($4, area),
+                         region = COALESCE($5, region),
+                         lookup_at = NOW()
+        WHERE id = $1 RETURNING *`,
+      [row.id, photoRef, attribution, area, region])).rows[0];
+    return updated || row;
+  } catch (error) {
+    // A failed lookup is recorded so it is not retried on every single view.
+    await pool.query('UPDATE places SET lookup_at = NOW() WHERE id = $1', [row.id]).catch(() => {});
+    return row;
+  }
+}
+
+/* The photograph itself. Streamed through the server so the key never reaches
+   a browser. 404 when there genuinely is no photograph, which the interface
+   renders as a placeholder rather than as a borrowed picture. */
+app.get('/api/places/:placeId/photo', async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    if (!PLACES_KEY) {
+      response.setHeader('Cache-Control', 'public, max-age=3600');
+      return fail(response, 404, 'No photo service is configured, so this place has no photograph. Set GOOGLE_PLACES_KEY to enable real photos.');
+    }
+    const place = await lookupPlace(row);
+    if (!place.photo_ref) {
+      response.setHeader('Cache-Control', 'public, max-age=86400');
+      return fail(response, 404, 'Google has no photograph for this place.');
+    }
+    const width = Math.min(Math.max(Number(request.query.w) || 640, 120), 1200);
+    const upstream = await fetch(
+      'https://maps.googleapis.com/maps/api/place/photo'
+      + '?maxwidth=' + width
+      + '&photo_reference=' + encodeURIComponent(place.photo_ref)
+      + '&key=' + encodeURIComponent(PLACES_KEY),
+      { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+    if (!upstream.ok) return fail(response, 404, 'That photograph could not be fetched.');
+    const type = upstream.headers.get('content-type') || 'image/jpeg';
+    if (!/^image\//.test(type)) return fail(response, 404, 'That photograph could not be fetched.');
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    response.setHeader('Content-Type', type);
+    response.setHeader('Cache-Control', 'public, max-age=604800');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    if (place.photo_attribution) response.setHeader('X-Photo-Attribution', String(place.photo_attribution).replace(/[\r\n]/g, ' ').slice(0, 300));
+    return response.end(buffer);
+  } catch (error) { next(error); }
+});
+
+/* Where a place is, in words. Used by a pin so it can show the area and the
+   state instead of a pair of numbers. */
+app.get('/api/places/:placeId/where', requireUser, async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    const place = await lookupPlace(row);
+    const parts = [place.area, place.district, place.region].filter(Boolean);
+    return ok(response, {
+      name: place.name,
+      address: place.address || null,
+      area: place.area || null,
+      district: place.district || null,
+      region: place.region || null,
+      // Said in words when we know them, and only falling back to the raw
+      // numbers when no lookup has ever succeeded.
+      label: parts.length ? [...new Set(parts)].join(', ') : (place.address || null),
+      hasPhoto: !!place.photo_ref,
+      lookedUp: !!place.lookup_at,
+      coordinates: place.latitude != null && place.longitude != null
+        ? { lat: Number(place.latitude), lng: Number(place.longitude) } : null
+    });
+  } catch (error) { next(error); }
+});
+
 app.get('/react', (_request, response) => response.sendFile(path.join(clientDist, 'index.html')));
 app.get('*', (request, response) => sendShell(request, response));
 
@@ -2445,6 +2827,51 @@ async function seedPlaceCatalogue() {
   }
 }
 
-async function initialize() { await pool.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8')); const password = process.env.ADMIN_PASSWORD || 'admin@123'; await pool.query(`INSERT INTO users(username,email,password_hash,display_name,is_admin) VALUES('admin','admin@socialcircle.local',$1,'Administrator',TRUE) ON CONFLICT(username) DO UPDATE SET password_hash=EXCLUDED.password_hash,is_admin=TRUE`, [await hashPassword(password)]); await seedPlaceCatalogue(); await bootstrapAdmin(); }
+/* The operator account.
+
+   Username and password come from ADMIN_USERNAME / ADMIN_PASSWORD so the real
+   credentials live in Railway's variables and never in the repository. The
+   defaults are the ones that were asked for, and they are only defaults: set
+   the variables and the repository stops being a place anyone can read your
+   password from.
+
+   The username is normalised because the users table requires a single
+   lowercase token - "social circle" is stored as "socialcircle", which is what
+   you type to sign in. */
+async function initialize() {
+  await pool.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8'));
+  const rawName = String(process.env.ADMIN_USERNAME || 'social circle');
+  const username = rawName.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '').slice(0, 30) || 'admin';
+  const password = process.env.ADMIN_PASSWORD || 'kritin@123';
+  const email = String(process.env.ADMIN_EMAIL_LOGIN || 'admin@socialcircle.local').trim().toLowerCase();
+  // An existing install already has an operator row, and both username and
+  // email are unique, so a plain upsert on one of them collides with the
+  // other. Settle the row by whichever key already exists, then insert only if
+  // neither does.
+  const hash = await hashPassword(password);
+  const existing = (await pool.query(
+    'SELECT id, username, email FROM users WHERE lower(email)=$1 OR username=$2 ORDER BY (username=$2) DESC LIMIT 1',
+    [email, username])).rows[0];
+  if (existing) {
+    // Only move the username if nothing else is using it.
+    const clash = (await pool.query('SELECT 1 FROM users WHERE username=$1 AND id<>$2', [username, existing.id])).rowCount;
+    await pool.query(
+      `UPDATE users SET username = CASE WHEN $3::int = 0 THEN $2 ELSE username END,
+                        password_hash=$1, is_admin=TRUE WHERE id=$4`,
+      [hash, username, clash, existing.id]);
+    if (clash) console.warn(`Another account already uses the username "${username}", so the operator account kept "${existing.username}".`);
+  } else {
+    await pool.query(
+      `INSERT INTO users(username,email,password_hash,display_name,is_admin)
+       VALUES($1,$2,$3,'Administrator',TRUE)`,
+      [username, email, hash]);
+  }
+  if (!process.env.ADMIN_PASSWORD) {
+    console.warn('ADMIN_PASSWORD is not set, so the operator account is using the built-in default. Set it as a Railway variable.');
+  }
+  console.log(`Operator sign-in: username "${username}".`);
+  await seedPlaceCatalogue();
+  await bootstrapAdmin();
+}
 initialize().catch(error => { console.error('Database startup failed:', error.message); process.exit(1); });
 module.exports = { createApp: () => app, addClient, notifyUser, isUserOnline, endStaleCallsFor, isCallPair };
