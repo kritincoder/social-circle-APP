@@ -522,3 +522,59 @@ CREATE TABLE IF NOT EXISTS partner_seen (
    TRUE: they may already have expenses recorded, and silently hiding
    those would look like data loss. */
 ALTER TABLE circles ADD COLUMN IF NOT EXISTS expenses_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+
+/* ============================================================
+   APP SETTINGS  (operator-controlled, global)
+
+   One row per setting, edited only by an administrator, read by
+   everyone. These are the levers that change how the app behaves
+   for every member at once - the points tier, for instance.
+
+   Deliberately global. The operator sets what the app does for
+   the whole world; they do not look at what any individual member
+   is doing. There is no per-member row here and no route that
+   returns one.
+   ============================================================ */
+CREATE TABLE IF NOT EXISTS app_settings (
+  key VARCHAR(60) PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO app_settings(key, value) VALUES ('points_tier', '15000')
+  ON CONFLICT (key) DO NOTHING;
+INSERT INTO app_settings(key, value) VALUES ('points_tier_label', 'Reward tier')
+  ON CONFLICT (key) DO NOTHING;
+
+/* Advertisement tier for a partner venue, and the recurring price the
+   operator set. Nothing here records a payment: a payment is only ever
+   recorded when a provider confirms one. */
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS tier VARCHAR(16) NOT NULL DEFAULT 'normal';
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS monthly_minor BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS currency CHAR(3) NOT NULL DEFAULT 'INR';
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS billing_status VARCHAR(16) NOT NULL DEFAULT 'none';
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS photo_ref TEXT;
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS area VARCHAR(160);
+DO $$ BEGIN
+  ALTER TABLE partner_venues ADD CONSTRAINT partner_tier_check CHECK (tier IN ('normal','advertisement'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+DO $$ BEGIN
+  ALTER TABLE partner_venues ADD CONSTRAINT partner_billing_check
+    CHECK (billing_status IN ('none','pending','active','cancelled'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+/* Places gain the two things a pin should show instead of raw numbers: the
+   area it is in, and a reference to a real photograph of that place. Both are
+   filled only from a real lookup - never guessed. */
+ALTER TABLE places ADD COLUMN IF NOT EXISTS area VARCHAR(160);
+ALTER TABLE places ADD COLUMN IF NOT EXISTS region VARCHAR(120);
+ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_ref TEXT;
+ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_attribution TEXT;
+ALTER TABLE places ADD COLUMN IF NOT EXISTS lookup_at TIMESTAMPTZ;
+
+/* The same restaurant must not be onboarded twice. Without this an operator
+   could add "Kunzum" in South Delhi repeatedly, and a member would be shown
+   what looks like the same suggestion again and again. Case-insensitive, and
+   scoped to the district so a genuine second branch elsewhere is still fine. */
+CREATE UNIQUE INDEX IF NOT EXISTS partner_venues_unique_name
+  ON partner_venues (lower(btrim(name)), lower(btrim(district)));
