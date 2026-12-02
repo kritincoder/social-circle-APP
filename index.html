@@ -1184,7 +1184,7 @@ button{ color:inherit; }
    smallest dimension; these were 15, 26 and 28. The switch keeps its 32px
    painted pill and gains a transparent border so the hit area is 40px. */
 .reviewPlace .linkBtn{ padding:6px 2px; min-height:36px; display:inline-flex; align-items:center; }
-#avatarEditBtn{ width:36px !important; height:36px !important; }
+#avatarEditBtn{ width:38px !important; height:38px !important; }
 .toggleSwitch{
   width:58px; height:40px;
   border:4px solid transparent; background-clip:padding-box;
@@ -1540,6 +1540,606 @@ html[data-theme="dark"] .tabbar::before{
   position:sticky; top:0; z-index:5;
 }
 
+
+/* ===================================================================
+   THEME: WHITE / MINIMAL, iOS-STYLE
+
+   Taken from the reference file's visual language and nothing else —
+   no markup moved, no handler touched, no button added or removed.
+   This block only restyles what is already on the page.
+
+   What was borrowed: the system font stack with heavy weights and
+   tight tracking, the large soft corner radii, the deep low-opacity
+   shadows, the spring easing, the small uppercase "eyebrow" label,
+   the segmented control, and pill-shaped chips.
+
+   What was deliberately NOT borrowed: its colours. The reference is
+   a cool blue-grey with iOS blue throughout. This is white and
+   near-white with one restrained accent, which is what was asked
+   for. No emoji are introduced anywhere.
+=================================================================== */
+:root{
+  /* White, not blue-grey. Surfaces separate by shadow, not by tint. */
+  --paper:#FFFFFF; --paper-dim:#F4F6F8; --card-bg:#FFFFFF;
+  --surface-raised:#FFFFFF; --surface-sunken:#F7F8FA;
+  --ink:#0E1216; --ink-soft:#5C6775; --ink-faint:#5F6A78;
+  --line:rgba(14,18,22,.09); --line-soft:rgba(14,18,22,.06);
+
+  /* One accent, used sparingly. */
+  /* 5.53:1 as text on white, and 5.53:1 under white text. The lighter
+     #0E8798 measured 4.25:1 in both directions, which fails AA. */
+  --teal:#0B7384; --accent-ink:#FFFFFF;
+  --link:#0B6E7D; --star:#8A5E08;
+  --ok-text:#1A6E46; --warn-text:#A8321B;
+  --coral-fill:#C8412C; --coral-text:#B23A23;
+
+  /* The reference's radius scale. */
+  --r-xs:10px; --r-sm:14px; --r-md:18px; --r-lg:22px; --r-xl:26px; --r-2xl:32px; --r-pill:999px;
+
+  /* Deep, soft, low-opacity. Depth comes from shadow, not borders. */
+  --e1: 0 1px 2px rgba(15,25,45,.04), 0 2px 8px rgba(15,25,45,.05);
+  --e2: 0 4px 14px rgba(15,25,45,.07), 0 1px 3px rgba(15,25,45,.04);
+  --e3: 0 8px 24px rgba(15,25,45,.10), 0 2px 6px rgba(15,25,45,.05);
+  --e4: 0 20px 50px rgba(15,25,45,.14), 0 4px 14px rgba(15,25,45,.08);
+  --ring: 0 0 0 4px rgba(14,135,152,.18);
+
+  --glass-bg: rgba(255,255,255,.72);
+  --glass-bg-strong: rgba(255,255,255,.88);
+  --glass-blur: blur(28px) saturate(190%);
+  --glass-edge: inset 0 1px 0 rgba(255,255,255,.9), inset 0 0 0 1px rgba(255,255,255,.6);
+  --glass-line: rgba(14,18,22,.07);
+  --glass-tint: linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,0) 60%);
+
+  --spring: cubic-bezier(.22,1.4,.36,1);
+  --ease: cubic-bezier(.32,.72,0,1);
+}
+html[data-theme="dark"]{
+  --paper:#0A0D12; --paper-dim:#141922; --card-bg:#141922;
+  --surface-raised:#1A2029; --surface-sunken:#10151C;
+  --ink:#F2F5FA; --ink-soft:#A6B2C4; --ink-faint:#93A0B2;
+  --line:rgba(255,255,255,.10); --line-soft:rgba(255,255,255,.06);
+  --teal:#2BB3C6; --accent-ink:#04171B;
+  --link:#4CC2D4; --star:#DCA63B;
+  --ok-text:#54C78E; --warn-text:#FF8E74;
+  --coral-fill:#C8412C; --coral-text:#FF9079;
+  --e1: 0 1px 3px rgba(0,0,0,.5);
+  --e2: 0 4px 14px rgba(0,0,0,.5);
+  --e3: 0 8px 24px rgba(0,0,0,.55);
+  --e4: 0 20px 50px rgba(0,0,0,.6), 0 4px 14px rgba(0,0,0,.5);
+  --ring: 0 0 0 4px rgba(43,179,198,.26);
+  --glass-bg: rgba(20,25,34,.68);
+  --glass-bg-strong: rgba(20,25,34,.9);
+  --glass-edge: inset 0 1px 0 rgba(255,255,255,.1), inset 0 0 0 1px rgba(255,255,255,.05);
+  --glass-line: rgba(255,255,255,.1);
+  --glass-tint: linear-gradient(180deg, rgba(255,255,255,.055), rgba(255,255,255,0) 60%);
+}
+
+/* ---------- TYPE: the reference's biggest single characteristic ---------- */
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Segoe UI",Inter,Roboto,sans-serif;
+  letter-spacing:-0.012em;
+}
+h1,h2,h3,h4,h5,
+.screenTitle,.convoListHead h3,.threadHeader,.feedCard h3,.spBody h3,.adMain h4,
+.wrTitle,.spHeadline h3,.exploreSectionHead h3,.districtCard h3,.homeSectionHead h3{
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Inter,sans-serif;
+  font-variation-settings:normal;
+}
+.screenTitle{ font-size:clamp(28px,3.3vw,34px); font-weight:800; letter-spacing:-0.032em; line-height:1.08; }
+h2{ font-weight:780; letter-spacing:-0.024em; }
+h3{ font-weight:760; letter-spacing:-0.022em; }
+h4,h5{ font-weight:700; letter-spacing:-0.016em; }
+.screenSub{ font-size:15px; line-height:1.47; color:var(--ink-soft); }
+/* The "eyebrow": small, tracked, uppercase, in the accent. */
+.feedKicker,.districtBarLabel,.expTotalLabel,.calDay h4,.navGroupLabel,.wrKicker,.formRow label{
+  font-size:11px; font-weight:700; letter-spacing:.12em; text-transform:uppercase;
+}
+.feedKicker,.districtBarLabel,.expTotalLabel{ color:var(--teal); }
+
+/* ---------- SURFACES ---------- */
+.feedCard,.eventCard,.savedTile,.sharedCard,.districtCard,.planCard,.reviewCard,.reqCard,
+.calItem,.exploreTile,.wrTile,.adRow,.spCard,.expTotal,.expOweRow{
+  background:var(--card-bg);
+  border:1px solid var(--line-soft);
+  box-shadow:var(--e2);
+  transition:transform .25s var(--spring), box-shadow .25s var(--ease), border-color .25s var(--ease);
+}
+.feedCard,.eventCard,.districtCard,.adRow,.wrTile{ border-radius:var(--r-xl); }
+.planCard,.reviewCard,.reqCard,.calItem,.savedTile,.sharedCard,.exploreTile,.expTotal,.expOweRow{ border-radius:var(--r-lg); }
+.spCard{ border-radius:var(--r-2xl); box-shadow:var(--e4); }
+.feedCard{ padding:20px 22px; }
+.feedCard:hover,.eventCard:hover,.districtCard:hover,.planCard:hover,.reviewCard:hover,
+.adRow:hover,.calItem:hover{ box-shadow:var(--e3); transform:translateY(-1px); }
+.savedTile:hover,.exploreTile:hover{ box-shadow:var(--e4); transform:translateY(-3px); }
+.emptyState{
+  border:1px solid var(--line-soft); border-radius:var(--r-xl);
+  background:var(--surface-sunken); padding:30px 22px; text-align:center;
+}
+
+/* ---------- CONTROLS: pills, heavier labels, spring press ---------- */
+.pillBtn,.chip,.districtChip{
+  border-radius:var(--r-pill); font-weight:650; letter-spacing:-0.005em;
+  transition:transform .25s var(--spring), background .2s var(--ease), border-color .2s var(--ease), box-shadow .2s var(--ease);
+}
+.pillBtn{ font-size:14px; padding:11px 18px; min-height:42px; border:1px solid var(--line); background:var(--card-bg); box-shadow:var(--e1); }
+.pillBtn:hover{ box-shadow:var(--e2); border-color:var(--line); }
+.pillBtn:active{ transform:scale(.96); }
+.pillBtn.primary{
+  background:var(--teal); color:var(--accent-ink); border-color:transparent;
+  box-shadow:0 10px 24px rgba(14,135,152,.26);
+}
+.pillBtn.primary:hover{ background:color-mix(in srgb,var(--teal) 90%,#000); box-shadow:0 12px 30px rgba(14,135,152,.32); }
+.chip{ font-size:14px; padding:10px 17px; min-height:42px; }
+.chip.active{ background:var(--ink); color:var(--paper); border-color:var(--ink); box-shadow:var(--e2); }
+.authSubmit,.threadInput button{
+  border-radius:var(--r-sm); font-weight:700; letter-spacing:-0.01em;
+  box-shadow:0 10px 24px rgba(14,135,152,.24);
+}
+.threadInput button{ border-radius:var(--r-pill); }
+input,textarea,select,.field input,.formRow input,.formRow textarea,.formRow select{
+  border-radius:var(--r-sm); background:var(--surface-sunken);
+  border:1px solid var(--line); font-size:15px; padding:13px 15px;
+}
+input:focus,textarea:focus,select:focus{ background:var(--card-bg); border-color:var(--teal); box-shadow:var(--ring); }
+
+/* ---------- NAVIGATION ---------- */
+.navItem{ border-radius:var(--r-sm); font-weight:600; font-size:15px; letter-spacing:-0.012em; }
+.navItem.active{ background:var(--ink); color:var(--paper); box-shadow:var(--e2); font-weight:680; }
+.navItem.createBtn{ background:var(--teal); color:var(--accent-ink); box-shadow:0 10px 24px rgba(14,135,152,.26); }
+.navItem.createBtn:hover{ background:color-mix(in srgb,var(--teal) 90%,#000); color:var(--accent-ink); }
+.sidenav{ border-right:1px solid var(--line-soft); }
+.topbar .tLeft{ font-weight:780; letter-spacing:-0.028em; font-size:17.5px; }
+.topbar .tLeft img{ border-radius:11px; }
+.avatar,.convoAvatar,.profileHead .av{ box-shadow:var(--e2); }
+
+/* ---------- MESSAGES ---------- */
+.convoItem{ border-radius:var(--r-lg); }
+.bubble{ border-radius:22px 22px 22px 7px; font-size:15px; box-shadow:var(--e1); }
+.msgRow.me .bubble{ border-radius:22px 22px 7px 22px; background:var(--teal); color:var(--accent-ink); }
+html[data-theme="dark"] .msgRow.me .bubble{ background:var(--teal); color:var(--accent-ink); }
+.threadInput input{ border-radius:var(--r-pill); }
+
+/* ---------- SHEETS AND FLOATING SURFACES ---------- */
+.formSheet,.createSheet,#moreDrawer{ border-radius:var(--r-2xl) var(--r-2xl) 0 0; }
+.searchPanel,.mapSheet{ border-radius:var(--r-2xl); }
+#notifDrawer{ border-radius:var(--r-2xl) 0 0 var(--r-2xl); }
+.swipe-card{ border-radius:var(--r-2xl); box-shadow:var(--e4); }
+.swipe-btn{ border-radius:var(--r-pill); box-shadow:var(--e3); }
+.swipe-btn:active{ transform:scale(.9); }
+
+/* The wordmark was still being set in the serif by an earlier rule. */
+.topbar .tLeft{ font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Inter,sans-serif; }
+#auth h1, .authCard h1{ font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",Inter,sans-serif; font-weight:800; letter-spacing:-0.03em; }
+
+/* Avatars were bright orange gradients, which fight a white minimal page.
+   They are now a quiet neutral with the initial in ink — the colour in the
+   interface stays reserved for the one accent. */
+.convoAvatar, .friendAv, .reviewAvatar, .wrPeer .av{
+  background:var(--surface-sunken) !important;
+  color:var(--ink-soft) !important;
+  border:1px solid var(--line);
+  font-weight:700;
+}
+html[data-theme="dark"] .convoAvatar, html[data-theme="dark"] .friendAv,
+html[data-theme="dark"] .reviewAvatar{
+  background:var(--surface-raised) !important; color:var(--ink-soft) !important;
+}
+/* The signed-in user's own avatar keeps the accent, so "you" is identifiable. */
+.avatar, .profileHead .av{
+  background:var(--teal) !important; color:var(--accent-ink) !important; font-weight:700;
+}
+
+/* ---------- MISC ---------- */
+.profileTabs button{ font-weight:650; font-size:14.5px; }
+.interestChip,.spFact,.pill,.reviewOutside{ border-radius:var(--r-pill); font-weight:650; }
+.eventDate{ border-radius:var(--r-md); background:var(--surface-sunken); }
+.toggleSwitch.on{ background:var(--teal); }
+.wrTile .n{ font-family:inherit; font-weight:800; letter-spacing:-0.035em; }
+.wrFigure{ font-family:inherit; font-weight:800; letter-spacing:-0.05em; }
+.wrTitle{ font-weight:760; letter-spacing:-0.024em; }
+.expAmt,.expOweAmt,.exShare,.wrTile .n{ font-variant-numeric:tabular-nums; }
+
+
+/* ===================================================================
+   LIQUID SELECTION, SKELETONS, MOTION
+=================================================================== */
+
+/* ---------- 1. THE SELECTION ITSELF ----------
+   A selected row is no longer a flat dark rectangle. The fill arrives with a
+   spring, carries a soft sheen across its top, and a thin light line along the
+   leading edge — the things that read as a liquid surface settling into place
+   rather than a colour swapping instantly. */
+.navItem{ position:relative; isolation:isolate; overflow:hidden; }
+.navItem::before{
+  content:''; position:absolute; inset:0; z-index:-2; border-radius:inherit;
+  background:var(--ink);
+  transform:scale(.82); opacity:0;
+  transition:transform .42s var(--spring), opacity .26s var(--ease);
+}
+.navItem.active::before{ transform:scale(1); opacity:1; }
+/* The sheen: a highlight that settles over the fill a beat later. */
+.navItem::after{
+  content:''; position:absolute; inset:0; z-index:-1; border-radius:inherit;
+  pointer-events:none; opacity:0;
+  background:linear-gradient(168deg, rgba(255,255,255,.26) 0%, rgba(255,255,255,.06) 38%, rgba(255,255,255,0) 68%);
+  transition:opacity .5s var(--ease) .08s;
+}
+.navItem.active::after{ opacity:1; }
+.navItem.active{ background:var(--ink); box-shadow:var(--e2); }
+html[data-theme="dark"] .navItem::before{ background:var(--ink); }
+html[data-theme="dark"] .navItem.active::after{
+  background:linear-gradient(168deg, rgba(255,255,255,.14) 0%, rgba(255,255,255,.03) 40%, rgba(255,255,255,0) 70%);
+}
+/* The accent rows keep their own colour under the same treatment. */
+.navItem.createBtn::before{ background:var(--teal); }
+.navItem.createBtn{ background:var(--teal); }
+.navItem.createBtn::before{ transform:scale(1); opacity:1; }
+.navItem.createBtn::after{ opacity:1; }
+
+/* Chips and segmented choices get the same arrival. */
+.chip, .districtChip{ position:relative; isolation:isolate; overflow:hidden; }
+.chip::before, .districtChip::before{
+  content:''; position:absolute; inset:0; z-index:-2; border-radius:inherit;
+  background:var(--ink); transform:scale(.7); opacity:0;
+  transition:transform .4s var(--spring), opacity .22s var(--ease);
+}
+.chip.active::before, .districtChip.active::before{ transform:scale(1); opacity:1; }
+.chip.active, .districtChip.active{ background:var(--ink); }
+.chip.active::after, .districtChip.active::after{
+  content:''; position:absolute; inset:0; z-index:-1; border-radius:inherit; pointer-events:none;
+  background:linear-gradient(170deg, rgba(255,255,255,.3), rgba(255,255,255,0) 62%);
+}
+.profileTabs button{ position:relative; }
+.profileTabs button::after{
+  content:''; position:absolute; left:50%; right:50%; bottom:-1px; height:2px;
+  background:var(--ink); border-radius:2px;
+  transition:left .38s var(--spring), right .38s var(--spring);
+}
+.profileTabs button.active{ border-color:transparent !important; }
+.profileTabs button.active::after{ left:0; right:0; }
+
+/* ---------- 2. SKELETON LOADING ----------
+   Shown while a screen's data is in flight, so the app reads as working
+   rather than empty. Shimmer, not spinner. */
+@keyframes skShimmer{ from{ background-position:-220% 0; } to{ background-position:220% 0; } }
+.skLine,.skPill,.skBlock,.skCircle,.spBand.sk{
+  background:linear-gradient(90deg,
+    color-mix(in srgb, var(--ink) 6%, transparent) 25%,
+    color-mix(in srgb, var(--ink) 11%, transparent) 37%,
+    color-mix(in srgb, var(--ink) 6%, transparent) 50%);
+  background-size:220% 100%;
+  animation:skShimmer 1.4s linear infinite;
+  border-radius:8px;
+}
+.skLine{ height:13px; margin-bottom:10px; }
+.skLine.tall{ height:24px; margin-bottom:14px; }
+.skLine.w60{ width:60%; } .skLine.w40{ width:40%; } .skLine.w80{ width:80%; }
+.skPill{ display:inline-block; height:30px; width:86px; border-radius:var(--r-pill); margin-right:8px; }
+.skRow{ margin:14px 0; }
+.skBlock{ height:74px; border-radius:var(--r-md); margin-top:14px; }
+.skCircle{ width:44px; height:44px; border-radius:50%; flex:none; }
+.spBand.sk{ border-radius:0; }
+.skCard{
+  background:var(--card-bg); border:1px solid var(--line-soft); border-radius:var(--r-xl);
+  padding:20px 22px; margin-bottom:14px; box-shadow:var(--e1);
+}
+.skCard .skHead{ display:flex; gap:13px; align-items:center; margin-bottom:14px; }
+.skCard .skHead > div{ flex:1; }
+.skeleton{ pointer-events:none; }
+@media (prefers-reduced-motion: reduce){
+  .skLine,.skPill,.skBlock,.skCircle,.spBand.sk{ animation:none; }
+}
+
+/* ---------- 3. SCREEN TRANSITIONS ----------
+   Content rises and settles with the same spring as the selection, so moving
+   between screens feels like one continuous material. */
+@keyframes screenIn{
+  from{ opacity:0; transform:translateY(10px) scale(.994); filter:blur(3px); }
+  to{ opacity:1; transform:none; filter:blur(0); }
+}
+.screen.active{ animation:screenIn .44s var(--ease); }
+/* Cards settle in sequence rather than all at once. */
+@keyframes cardIn{ from{ opacity:0; transform:translateY(8px); } to{ opacity:1; transform:none; } }
+.screen.active .feedCard, .screen.active .eventCard, .screen.active .wrTile,
+.screen.active .planCard, .screen.active .reviewCard, .screen.active .adRow,
+.screen.active .calItem, .screen.active .expTotal{
+  animation:cardIn .4s var(--ease) both;
+}
+.screen.active .feedCard:nth-child(2), .screen.active .wrTile:nth-child(2),
+.screen.active .eventCard:nth-child(2), .screen.active .calItem:nth-child(2){ animation-delay:.04s; }
+.screen.active .feedCard:nth-child(3), .screen.active .wrTile:nth-child(3),
+.screen.active .eventCard:nth-child(3), .screen.active .calItem:nth-child(3){ animation-delay:.08s; }
+.screen.active .feedCard:nth-child(4), .screen.active .wrTile:nth-child(4),
+.screen.active .eventCard:nth-child(4), .screen.active .calItem:nth-child(4){ animation-delay:.12s; }
+.screen.active .wrTile:nth-child(n+5){ animation-delay:.16s; }
+
+/* ---------- 4. THE DICE ---------- */
+.diceBar{
+  display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+  margin-bottom:22px; padding-bottom:20px; border-bottom:1px solid var(--line-soft);
+}
+.diceBtn{
+  display:inline-flex; align-items:center; gap:10px;
+  padding:12px 20px 12px 15px; min-height:46px;
+  border:1px solid transparent; border-radius:var(--r-pill);
+  background:var(--teal); color:var(--accent-ink);
+  font-size:15px; font-weight:700; letter-spacing:-0.012em; font-family:inherit;
+  box-shadow:0 10px 26px rgba(14,135,152,.28);
+  transition:transform .3s var(--spring), box-shadow .3s var(--ease);
+  cursor:pointer; position:relative; isolation:isolate; overflow:hidden;
+}
+.diceBtn::after{
+  content:''; position:absolute; inset:0; z-index:0; border-radius:inherit; pointer-events:none;
+  background:linear-gradient(170deg, rgba(255,255,255,.3), rgba(255,255,255,0) 58%);
+}
+.diceBtn > *{ position:relative; z-index:1; }
+.diceBtn:hover{ transform:translateY(-1px); box-shadow:0 14px 32px rgba(14,135,152,.34); }
+.diceBtn:active{ transform:scale(.96); }
+.diceBtn:disabled{ opacity:.75; cursor:wait; }
+.diceFace{ display:flex; width:24px; height:24px; }
+.diceFace svg{ width:24px; height:24px; }
+@keyframes diceRoll{
+  0%{ transform:rotate(0) scale(1); }
+  28%{ transform:rotate(190deg) scale(1.16); }
+  56%{ transform:rotate(360deg) scale(.94); }
+  80%{ transform:rotate(520deg) scale(1.06); }
+  100%{ transform:rotate(720deg) scale(1); }
+}
+.diceFace.rolling{ animation:diceRoll .62s var(--ease); }
+.cuisineRow{ display:flex; gap:8px; overflow-x:auto; scrollbar-width:none; padding:2px; }
+.cuisineRow::-webkit-scrollbar{ display:none; }
+.spWrap{ margin-top:4px; padding-top:0; border-top:none; }
+
+/* ---------- 5. SIGN-IN SCREEN ---------- */
+#auth{ padding:28px; }
+#auth .logoWrap{ width:92px; height:92px; margin-bottom:22px; }
+#auth h1{ font-size:clamp(30px,6vw,38px); font-weight:800; letter-spacing:-0.034em; }
+#auth p.tag{ font-size:15px; line-height:1.5; max-width:360px; margin-top:10px; }
+.authCard{
+  margin-top:30px; max-width:382px; padding:26px;
+  border-radius:var(--r-2xl); border:1px solid var(--line-soft);
+  box-shadow:var(--e4); background:var(--card-bg);
+}
+.authCard.adminMode{ box-shadow:var(--e4), 0 0 0 2px var(--teal); }
+.authToggle{ background:var(--surface-sunken); border-radius:var(--r-sm); padding:4px; position:relative; }
+.authToggle button{ border-radius:11px; font-weight:700; font-size:14px; position:relative; z-index:1; transition:color .3s var(--ease); }
+.authToggle button.active{ background:var(--card-bg); box-shadow:var(--e1); }
+.authAdminNote{
+  font-size:12.5px; line-height:1.5; color:var(--teal); font-weight:600;
+  background:color-mix(in srgb, var(--teal) 9%, transparent);
+  border:1px solid color-mix(in srgb, var(--teal) 26%, transparent);
+  border-radius:var(--r-sm); padding:11px 13px; margin-bottom:14px;
+}
+.authAdminNote[hidden]{ display:none; }
+.authAdminBtn{
+  position:absolute; right:20px; bottom:calc(20px + env(safe-area-inset-bottom)); z-index:10;
+  display:inline-flex; align-items:center; gap:8px;
+  padding:10px 16px; min-height:42px; border-radius:var(--r-pill);
+  border:1px solid var(--line); background:var(--glass-bg-strong);
+  -webkit-backdrop-filter:var(--glass-blur); backdrop-filter:var(--glass-blur);
+  box-shadow:var(--glass-edge), var(--e2);
+  color:var(--ink-soft); font-size:13.5px; font-weight:650; font-family:inherit; cursor:pointer;
+  transition:transform .25s var(--spring), color .2s var(--ease), box-shadow .25s var(--ease);
+}
+.authAdminBtn svg{ width:17px; height:17px; }
+.authAdminBtn:hover{ color:var(--ink); box-shadow:var(--glass-edge), var(--e3); transform:translateY(-1px); }
+.authAdminBtn:active{ transform:scale(.96); }
+
+/* ---------- 6. CALL CONTROLS SIDE BY SIDE ----------
+   The audio and video buttons sat at opposite ends of the conversation
+   header, far apart and easy to miss. They are one pair now, at the end. */
+.threadHeader{ gap:10px; }
+.threadActions{ display:flex; align-items:center; gap:6px; margin-left:auto; }
+.threadActions .iconBtn{ width:42px; height:42px; }
+#threadExpensesBtn{ margin-left:auto; margin-right:4px; }
+.threadActions + #threadExpensesBtn{ margin-left:0; }
+
+/* ---------- 7. WRAPPED AS A DECK ---------- */
+.wrStory{ background:#07080B; }
+.wrSlide{ padding:104px 44px 150px; gap:18px; }
+.wrFigure{ font-size:clamp(80px, 21vw, 150px); line-height:.88; letter-spacing:-0.055em; }
+.wrFigure.text{ font-size:clamp(40px, 11vw, 68px); line-height:1; }
+.wrTitle{ font-size:clamp(24px, 5.6vw, 32px); }
+.wrDetail{ font-size:16px; line-height:1.6; }
+.wrKicker{ font-size:11px; letter-spacing:.18em; opacity:.66; }
+/* A slide is a card on a stage, the way a deck reads, rather than text on a
+   full-bleed wash. */
+.wrStage{ max-width:600px; padding:0 18px; }
+.wrSlide{
+  border-radius:34px;
+  background:rgba(255,255,255,.05);
+  border:1px solid rgba(255,255,255,.1);
+  -webkit-backdrop-filter:blur(26px) saturate(150%); backdrop-filter:blur(26px) saturate(150%);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.18), 0 40px 90px rgba(0,0,0,.5);
+  inset:54px 0 104px;
+}
+.wrSlide.on{ transition:opacity .52s var(--ease), transform .62s var(--spring); }
+.wrChip{ background:rgba(255,255,255,.16); border-color:rgba(255,255,255,.22); font-size:13px; padding:8px 14px; }
+.wrBar{ height:3px; }
+.wrActions .pillBtn{ font-weight:650; }
+.wrMonths div{ border-radius:5px 5px 0 0; }
+/* No activity for a year: say so, plainly, rather than showing zeros. */
+.wrNone{
+  text-align:center; padding:44px 26px;
+  border:1px solid var(--line-soft); border-radius:var(--r-2xl);
+  background:var(--surface-sunken);
+}
+.wrNone h3{ font-size:21px; font-weight:760; letter-spacing:-0.022em; }
+.wrNone p{ font-size:14.5px; color:var(--ink-soft); line-height:1.6; margin-top:8px; max-width:46ch; margin-inline:auto; }
+
+/* ---------- 8. POINTS ---------- */
+.pointsCard{
+  display:flex; align-items:center; gap:18px;
+  background:var(--card-bg); border:1px solid var(--line-soft); border-radius:var(--r-xl);
+  padding:20px 22px; box-shadow:var(--e2); margin-bottom:22px;
+}
+.pointsNum{
+  font-size:34px; font-weight:800; letter-spacing:-0.035em;
+  font-variant-numeric:tabular-nums; color:var(--ink); line-height:1;
+}
+.pointsBody{ flex:1; min-width:0; }
+.pointsBody h4{ font-size:15px; font-weight:700; }
+.pointsBody p{ font-size:13.5px; color:var(--ink-soft); margin-top:4px; line-height:1.5; }
+.pointsMeter{
+  margin-top:11px; height:7px; border-radius:var(--r-pill);
+  background:color-mix(in srgb, var(--ink) 8%, transparent); overflow:hidden;
+}
+.pointsMeter i{
+  display:block; height:100%; border-radius:inherit; background:var(--teal);
+  transition:width .8s var(--ease);
+}
+.pointsLedger{ margin-top:4px; margin-bottom:22px; }
+.pointsRow{
+  display:flex; align-items:baseline; justify-content:space-between; gap:14px;
+  padding:12px 2px; border-bottom:1px solid var(--line-soft); font-size:14px;
+}
+.pointsRow:last-child{ border-bottom:none; }
+.pointsRow span{ color:var(--ink-soft); font-size:13px; }
+.pointsRow b{ font-variant-numeric:tabular-nums; font-weight:700; }
+
+
+/* ===================================================================
+   CRISPER GLASS, DEEPER DARK, DASHBOARD
+=================================================================== */
+
+/* ---------- GLASS: more of it, and sharper ----------
+   More blur and more saturation for the frosted depth, plus two things that
+   make glass read as *crisp* rather than merely blurry: a brighter specular
+   line along the top edge, and a faint inner rim all the way round, so the
+   pane has a visible thickness where it meets what is behind it. */
+:root{
+  --glass-bg: rgba(255,255,255,.6);
+  --glass-bg-strong: rgba(255,255,255,.8);
+  --glass-blur: blur(56px) saturate(205%) brightness(1.08);
+  --glass-edge:
+    inset 0 1.5px 0 rgba(255,255,255,1),
+    inset 0 0 0 1px rgba(255,255,255,.62),
+    inset 0 -1px 0 rgba(14,18,22,.055),
+    inset 0 -18px 32px -22px rgba(14,18,22,.08);
+  --glass-tint: linear-gradient(174deg, rgba(255,255,255,.52) 0%, rgba(255,255,255,.14) 34%, rgba(255,255,255,0) 68%);
+  --glass-line: rgba(14,18,22,.06);
+}
+html[data-theme="dark"]{
+  /* Deeper, cooler, and more separated than before: the page recedes further
+     so cards and glass lift off it instead of sitting flush. */
+  --paper:#07090D; --paper-dim:#11151C; --card-bg:#141922;
+  --surface-raised:#1B212C; --surface-sunken:#0D1117;
+  --ink:#F4F7FB; --ink-soft:#AEBACB; --ink-faint:#94A1B4;
+  --line:rgba(255,255,255,.11); --line-soft:rgba(255,255,255,.065);
+  --glass-bg: rgba(16,21,29,.6);
+  --glass-bg-strong: rgba(16,21,29,.84);
+  --glass-blur: blur(56px) saturate(185%) brightness(1.14);
+  --glass-edge:
+    inset 0 1.5px 0 rgba(255,255,255,.17),
+    inset 0 0 0 1px rgba(255,255,255,.075),
+    inset 0 -1px 0 rgba(0,0,0,.4),
+    inset 0 -18px 32px -22px rgba(0,0,0,.5);
+  --glass-tint: linear-gradient(174deg, rgba(255,255,255,.1) 0%, rgba(255,255,255,.03) 34%, rgba(255,255,255,0) 68%);
+  --glass-line: rgba(255,255,255,.1);
+  --e1: 0 1px 3px rgba(0,0,0,.55);
+  --e2: 0 4px 16px rgba(0,0,0,.55), 0 1px 3px rgba(0,0,0,.4);
+  --e3: 0 10px 28px rgba(0,0,0,.6), 0 2px 8px rgba(0,0,0,.45);
+  --e4: 0 24px 60px rgba(0,0,0,.68), 0 6px 18px rgba(0,0,0,.5);
+}
+/* In dark mode a flat card needs a top highlight too, or it reads as a hole
+   rather than a surface. */
+html[data-theme="dark"] .feedCard, html[data-theme="dark"] .eventCard,
+html[data-theme="dark"] .wrTile, html[data-theme="dark"] .planCard,
+html[data-theme="dark"] .reviewCard, html[data-theme="dark"] .adRow,
+html[data-theme="dark"] .calItem, html[data-theme="dark"] .spCard,
+html[data-theme="dark"] .pointsCard, html[data-theme="dark"] .adStat,
+html[data-theme="dark"] .authCard, html[data-theme="dark"] .expTotal{
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.055), var(--e2);
+  border-color:var(--line-soft);
+}
+html[data-theme="dark"] .feedCard:hover, html[data-theme="dark"] .adRow:hover,
+html[data-theme="dark"] .planCard:hover, html[data-theme="dark"] .calItem:hover{
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.08), var(--e3);
+}
+html[data-theme="dark"] .emptyState{ background:var(--surface-sunken); }
+html[data-theme="dark"] input, html[data-theme="dark"] textarea,
+html[data-theme="dark"] select{ background:var(--surface-sunken); }
+
+/* The Create row keeps its accent in both themes; a dark-mode rule for every
+   nav row's fill was overriding it. */
+html[data-theme="dark"] .navItem.createBtn::before,
+.navItem.createBtn::before{ background:var(--teal) !important; }
+html[data-theme="dark"] .navItem.createBtn,
+.navItem.createBtn{ background:var(--teal) !important; color:var(--accent-ink) !important; }
+html[data-theme="dark"] .navItem.createBtn:hover,
+.navItem.createBtn:hover{ color:var(--accent-ink) !important; }
+
+/* ---------- PLACE PHOTOGRAPHS ---------- */
+.sheetPhoto{
+  height:150px; border-radius:var(--r-lg); margin-bottom:16px;
+  background-size:cover; background-position:center;
+  display:flex; align-items:center; justify-content:center;
+  border:1px solid var(--line-soft);
+}
+.sheetPhotoLetter{
+  font-size:40px; font-weight:800; letter-spacing:-0.04em; color:rgba(255,255,255,.9);
+  text-shadow:0 2px 12px rgba(0,0,0,.35);
+}
+.sheetPhoto.hasPhoto .sheetPhotoLetter{ display:none; }
+.sheetWhere{ color:var(--ink-soft); font-size:13.5px; margin-top:4px; }
+/* A place with no photograph shows its gradient and initial, never someone
+   else's picture. The broken-image frame is suppressed. */
+.et-img, .placeHero, .sc-img, .st-img, .swipe-card .photo{
+  background-size:cover; background-position:center; background-repeat:no-repeat;
+}
+
+/* ---------- ADMIN DASHBOARD ---------- */
+.adStats{
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:13px; margin-bottom:16px;
+}
+.adStat{
+  background:var(--card-bg); border:1px solid var(--line-soft); border-radius:var(--r-xl);
+  padding:19px 20px; box-shadow:var(--e2);
+}
+.adStatN{
+  font-size:27px; font-weight:800; letter-spacing:-0.032em; line-height:1.1;
+  font-variant-numeric:tabular-nums;
+}
+.adStatL{ font-size:13px; font-weight:650; color:var(--ink-soft); margin-top:5px; }
+.adStatD{ font-size:12px; color:var(--ink-faint); margin-top:6px; line-height:1.45; }
+.adPrivacy{
+  display:flex; gap:10px; align-items:flex-start;
+  font-size:13px; line-height:1.55; color:var(--ink-soft);
+  background:var(--surface-sunken); border:1px solid var(--line-soft);
+  border-radius:var(--r-lg); padding:14px 16px; margin-bottom:24px;
+}
+.adPrivacy svg{ flex:none; margin-top:1px; color:var(--teal); }
+.adTabs{ display:flex; gap:9px; margin-bottom:22px; overflow-x:auto; scrollbar-width:none; padding:2px; }
+.adTabs::-webkit-scrollbar{ display:none; }
+.adTable{
+  width:100%; border-collapse:separate; border-spacing:0;
+  background:var(--card-bg); border:1px solid var(--line-soft);
+  border-radius:var(--r-lg); overflow:hidden; box-shadow:var(--e1);
+  font-size:14px;
+}
+.adTable th{
+  text-align:left; font-size:11px; font-weight:700; letter-spacing:.1em; text-transform:uppercase;
+  color:var(--ink-faint); padding:13px 16px; background:var(--surface-sunken);
+  border-bottom:1px solid var(--line-soft);
+}
+.adTable td{ padding:14px 16px; border-bottom:1px solid var(--line-soft); }
+.adTable tr:last-child td{ border-bottom:none; }
+.adTable td:not(:first-child){ font-variant-numeric:tabular-nums; }
+.adTier{
+  font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase;
+  color:var(--teal); border:1px solid currentColor; border-radius:var(--r-pill); padding:2px 9px;
+}
+.adSetMsg{
+  margin-top:13px; font-size:13.5px; line-height:1.5; padding:11px 14px; border-radius:var(--r-sm);
+}
+.adSetMsg[hidden]{ display:none; }
+.adSetMsg.ok{ color:var(--ok-text); background:color-mix(in srgb, var(--ok-text) 10%, transparent); border:1px solid color-mix(in srgb, var(--ok-text) 28%, transparent); }
+.adSetMsg.bad{ color:var(--coral-text); background:color-mix(in srgb, var(--coral-fill) 10%, transparent); border:1px solid color-mix(in srgb, var(--coral-fill) 30%, transparent); }
+@media (max-width:620px){
+  .adTable{ font-size:13px; }
+  .adTable th, .adTable td{ padding:11px 12px; }
+}
+
 </style>
 </head>
 <body>
@@ -1547,6 +2147,12 @@ html[data-theme="dark"] .tabbar::before{
 <!-- ================= AUTH GATE ================= -->
 <div id="auth">
   <button class="iconBtn" id="authThemeBtn" title="Toggle theme"></button>
+  <!-- Operator entrance. Signing in here goes through exactly the same
+       authentication as anyone else; it only lands on the admin dashboard
+       afterwards. The server refuses every admin route to a non-admin. -->
+  <button class="authAdminBtn" id="authAdminBtn">
+    <span data-icon="shield"></span><span>Admin</span>
+  </button>
   <div class="logoWrap"><img id="logoImgAuth" alt="Social Circle logo"></div>
   <h1>Social Circle</h1>
   <p class="tag">Sign in to enter. People, places and plans, through the friends whose taste you trust.</p>
@@ -1555,6 +2161,7 @@ html[data-theme="dark"] .tabbar::before{
       <button id="toLogin" class="active">Log in</button>
       <button id="toSignup">Sign up</button>
     </div>
+    <p class="authAdminNote" id="authAdminNote" hidden>Administrator sign-in. Use your admin account; everything else works the same.</p>
     <div id="authError" style="display:none; background:rgba(225,90,66,0.1); color:var(--coral); border:1px solid rgba(225,90,66,0.3); border-radius:10px; padding:10px 12px; font-size:12.5px; margin-bottom:12px;"></div>
     <form id="authForm">
       <div class="field" id="nameField" style="display:none;">
@@ -1682,6 +2289,15 @@ html[data-theme="dark"] .tabbar::before{
     <div class="screenInner">
       <h2 class="screenTitle">Discover</h2>
       <p class="screenSub">Swipe right to keep it, left to teach the feed what's not for you.</p>
+      <!-- The dice sits above the deck: a member who does not want their
+           friends' recommendations does not have to swipe through them first. -->
+      <div class="diceBar">
+        <button class="diceBtn" id="diceBtn" aria-label="Surprise me with a partner restaurant">
+          <span class="diceFace" data-icon="dice"></span>
+          <span class="diceLabel">Surprise me</span>
+        </button>
+        <div class="cuisineRow" id="cuisineRow" role="group" aria-label="Kind of place"></div>
+      </div>
       <div class="discoverWrap">
         <div class="card-stack" id="cardStack"></div>
         <div class="swipe-controls">
@@ -1694,14 +2310,10 @@ html[data-theme="dark"] .tabbar::before{
       <!-- Surprise me. Hidden until the swipe deck is finished, which is the
            moment a member actually wants another idea. -->
       <section class="spWrap" id="spWrap" hidden>
-        <div class="spHeadline">
-          <h3>Out of cards. Want a suggestion?</h3>
-          <p>One of our partner restaurants, picked at random. These are places we have partnered with &mdash; not a ranking of the whole city.</p>
-        </div>
         <div class="districtBar">
           <span class="districtBarLabel">District</span>
           <select id="spDistrictSelect" class="districtSelect" aria-label="Which district"></select>
-          <button class="pillBtn primary" id="spAgainBtn"><span data-icon="dice"></span>Surprise me</button>
+          <button class="pillBtn" id="spAgainBtn">Roll again</button>
         </div>
         <div id="spResult"></div>
       </section>
@@ -1866,8 +2478,10 @@ html[data-theme="dark"] .tabbar::before{
         <div class="threadHeader">
           <span style="display:flex;align-items:center;"><button class="backBtn" id="backBtn"><span data-icon="back"></span> Back</button><span id="threadTitle"></span></span>
           <button class="pillBtn" id="threadExpensesBtn" title="Split expenses for this group" hidden><span data-icon="wallet"></span>Split expenses</button>
-          <button class="iconBtn" id="callBtn" title="Voice call" disabled aria-disabled="true"></button>
-          <button class="iconBtn" id="videoCallBtn" title="Video call" disabled aria-disabled="true"></button>
+          <span class="threadActions">
+            <button class="iconBtn" id="callBtn" title="Voice call" disabled aria-disabled="true"></button>
+            <button class="iconBtn" id="videoCallBtn" title="Video call" disabled aria-disabled="true"></button>
+          </span>
         </div>
         <div class="pinnedRow" id="pinnedRow" style="display:none;"></div>
         <div class="threadMsgs" id="threadMsgs"></div>
@@ -1893,17 +2507,14 @@ html[data-theme="dark"] .tabbar::before{
     </div>
   </section>
 
-  <!-- ADMIN: PARTNER RESTAURANTS -->
+  <!-- ADMIN DASHBOARD -->
   <section class="screen" id="screen-admin">
     <div class="screenInner">
-      <h2 class="screenTitle">Admin</h2>
-      <p class="screenSub">Restaurants you have partnered with. These are the only places Surprise me suggests, so a member only ever sees what you have put here.</p>
-      <div class="districtBar">
-        <span class="districtBarLabel">Partners</span>
-        <button class="pillBtn primary" id="adAddBtn">Add a restaurant</button>
-        <button class="pillBtn" id="adRefreshBtn"><span data-icon="refresh"></span>Refresh</button>
-      </div>
-      <div id="adList"></div>
+      <h2 class="screenTitle">Dashboard</h2>
+      <p class="screenSub">What is running, what is coming in, and the settings that apply to everyone.</p>
+      <div id="adOverview"></div>
+      <div class="adTabs" id="adTabs"></div>
+      <div id="adPanel"></div>
     </div>
   </section>
 
@@ -1938,6 +2549,8 @@ html[data-theme="dark"] .tabbar::before{
           </div>
         </div>
       </div>
+      <!-- Points, earned from what the member has actually contributed. -->
+      <div id="profPoints"></div>
       <div id="editProfileForm" style="display:none; border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:20px;">
         <div class="createLabel" style="margin-top:0;">Display name</div>
         <input type="text" id="editDisplayName" style="width:100%;">
@@ -2177,8 +2790,19 @@ function icon(name, size){
   size = size || 20;
   return '<svg viewBox="0 0 24 24" width="'+size+'" height="'+size+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+(ICONS[name]||'')+'</svg>';
 }
+/* Was: a stock photograph seeded by the place id, which put a picture of
+   somewhere else on every real cafe. Now: that place's own photograph, served
+   by our own backend so the API key stays server-side. A place with no
+   photograph returns 404 and the card falls back to the gradient and its
+   initial — an honest blank rather than a borrowed image. */
 function photoUrl(seed, w, h){
-  return 'https://picsum.photos/seed/' + encodeURIComponent(String(seed)) + '/' + w + '/' + h;
+  return '/api/places/' + encodeURIComponent(String(seed)) + '/photo?w=' + (w || 640);
+}
+/* A background that degrades to nothing if the image 404s, rather than showing
+   a broken frame. The gradient underneath is always drawn. */
+function placeBg(id, tint, w, h){
+  const grad = tint || 'linear-gradient(160deg, rgba(14,18,22,.1), rgba(14,18,22,.35))';
+  return grad + ", url('" + photoUrl(id, w, h) + "')";
 }
 function wireStaticIcons(){
   const map = {
@@ -2665,7 +3289,12 @@ function enterApp(user){
     // District, circle reviews, real events and the swipe deck. The home feed
     // and Explore both read from this, so it is part of the first screen.
     loadDiscoveryData();
-    checkAdmin();
+    checkAdmin().then(()=>{
+      if(!adminSignInRequested) return;
+      adminSignInRequested = false;
+      if(adminIsAdmin) switchScreen('admin');
+      else toast('That account is not an administrator');
+    });
     // Plan, Shortlist, Calendar and Group expenses used to be fetched here,
     // on boot, for a user who is looking at Home and may never open any of
     // them. Each is now fetched the first time its screen is opened (see
@@ -2985,7 +3614,8 @@ const SCREEN_LOADERS = {
   messages:  () => loadConversations(),
   map:       () => loadFriendLocations(),
   wrapped:   () => loadWrapped(),
-  admin:     () => loadAdmin()
+  admin:     () => loadAdmin(),
+  profile:   () => loadPoints()
 };
 function ensureScreenData(id, force){
   if(!backendAvailable || !currentUser || !currentUser.id) return;
@@ -3010,7 +3640,7 @@ function switchScreen(id){
   // Rendering from what is already in memory is instant and happens every
   // visit; the network request behind it is rate-limited by ensureScreenData.
   if(id==='messages') renderConvoList();
-  if(id==='discover') showSurpriseIfDeckEmpty();
+  if(id==='discover') buildCuisineRow();
   ensureScreenData(id);
 }
 document.querySelectorAll('[data-screen]').forEach(el=>{
@@ -3179,7 +3809,7 @@ const stackEl=document.getElementById('cardStack'), sigFeed=document.getElementB
 function renderStack(){
   stackEl.innerHTML='';
   if(deck.length===0){
-    stackEl.innerHTML=`<div class="swipe-card deckDone"><div class="deckDoneInner"><p>That's every card for now.</p><p class="deckDoneSub">Surprise me is below.</p><button class="pillBtn" style="margin-top:14px;" id="reloadDeckBtn">Start over</button></div></div>`;
+    stackEl.innerHTML=`<div class="swipe-card deckDone"><div class="deckDoneInner"><p>That's every card for now.</p><p class="deckDoneSub">Roll the dice above for a suggestion.</p><button class="pillBtn" style="margin-top:14px;" id="reloadDeckBtn">Start over</button></div></div>`;
     const rb=document.getElementById('reloadDeckBtn');
     if(rb) rb.onclick=()=>loadDeck(true);
     showSurpriseIfDeckEmpty();
@@ -3333,12 +3963,49 @@ function placeSheetHtml(p){
   const proof = Number(d.circle_reviews)>0
     ? (d.circle_reviews+(Number(d.circle_reviews)===1?' review':' reviews')+' from your circle')
     : '';
-  return `<div class="feedKicker"><span class="dot" style="background:${p.color||'#54677C'}"></span>${escHtml(String(p.category||'Place').toUpperCase())}</div>
-    <h3>${escHtml(p.name)}</h3><p style="color:var(--ink-soft);font-size:13.5px;margin-top:4px;">${escHtml([p.address,p.district].filter(Boolean).join(' · '))}</p>
+  // Google Maps is opened by NAME and coordinates together. Sending bare
+  // coordinates drops a pin on whatever is at that point, which is why a
+  // recommendation would not open as the venue; the name makes it resolve to
+  // the place itself.
+  const maps = 'https://www.google.com/maps/search/?api=1&query='
+    + encodeURIComponent([p.name, p.address, p.district].filter(Boolean).join(', '))
+    + (p.lat!=null && p.lng!=null ? '&query_place_id=' : '');
+  const dir = 'https://www.google.com/maps/dir/?api=1&destination='
+    + encodeURIComponent([p.name, p.address, p.district].filter(Boolean).join(', '));
+  return `<div class="sheetPhoto" id="sheetPhoto-${escAttr(p.id)}" style="background-image:linear-gradient(160deg, ${p.color||'#54677C'}33, rgba(14,18,22,.45))">
+      <span class="sheetPhotoLetter">${escHtml((String(p.name||'?').trim()[0]||'?').toUpperCase())}</span>
+    </div>
+    <div class="feedKicker"><span class="dot" style="background:${p.color||'#54677C'}"></span>${escHtml(String(p.category||'Place').toUpperCase())}</div>
+    <h3>${escHtml(p.name)}</h3>
+    <p class="sheetWhere" id="sheetWhere-${escAttr(p.id)}">${escHtml([p.address,p.district].filter(Boolean).join(' · '))}</p>
     ${proof?`<p style="font-size:12.5px;color:var(--link);margin-top:8px;font-weight:600;">${proof}</p>`:''}
     <div class="feedMeta"><button class="pillBtn ${isSaved?'saved':''}" onclick="toggleSavePlace('${p.id}')">${isSaved?'Saved':'Save'}</button>
     <button class="pillBtn" onclick="openPlace('${p.id}')">Full page</button>
-    <button class="pillBtn" onclick="window.open('https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}','_blank')">Directions</button></div>`;
+    <button class="pillBtn" onclick="window.open('${escAttr(maps)}','_blank','noopener')">Open in Maps</button>
+    <button class="pillBtn" onclick="window.open('${escAttr(dir)}','_blank','noopener')">Directions</button></div>`;
+}
+
+/* Fill in the photograph and the area after the sheet is on screen, so the
+   sheet opens instantly and the lookup never blocks it. Both are optional:
+   with no photograph the lettered placeholder stays, and with no area the
+   address it already had stays. Nothing is substituted. */
+async function hydratePlaceSheet(id){
+  const photoEl = document.getElementById('sheetPhoto-' + id);
+  const whereEl = document.getElementById('sheetWhere-' + id);
+  if(photoEl){
+    const probe = new Image();
+    probe.onload = ()=>{
+      photoEl.style.backgroundImage = `linear-gradient(160deg, rgba(14,18,22,.12), rgba(14,18,22,.5)), url('${photoUrl(id, 800)}')`;
+      photoEl.classList.add('hasPhoto');
+    };
+    probe.src = photoUrl(id, 800);
+  }
+  if(whereEl){
+    const r = await apiCallRaw('/api/places/' + encodeURIComponent(id) + '/where', { method:'GET' });
+    if(r.reachable && r.json && r.json.success && r.json.data.label){
+      whereEl.textContent = r.json.data.label;
+    }
+  }
 }
 function eventSheetHtml(e){
   const interested = e.my_interest===true || state.savedEvents.has(String(e.id));
@@ -3352,7 +4019,12 @@ function eventSheetHtml(e){
 }
 function toggleSavePlace(id){ state.savedPlaces.has(id)?state.savedPlaces.delete(id):state.savedPlaces.add(id); if(document.getElementById('mapSheet').classList.contains('show')) openSheet(placeSheetHtml(places.find(p=>p.id===id))); if(state.activePlace===id) renderPlaceDetail(id); track('place_saved',{id}); renderFeed(); renderProfileTab(); persistState(); }
 function toggleSaveEvent(id){ state.savedEvents.has(id)?state.savedEvents.delete(id):state.savedEvents.add(id); if(document.getElementById('mapSheet').classList.contains('show')) openSheet(eventSheetHtml(events.find(e=>e.id===id))); track('event_saved',{id}); renderEvents(); renderProfileTab(); persistState(); }
-function openSheet(html){ document.getElementById('mapSheetBody').innerHTML=html; document.getElementById('mapSheet').classList.add('show'); }
+function openSheet(html){
+  document.getElementById('mapSheetBody').innerHTML=html;
+  document.getElementById('mapSheet').classList.add('show');
+  const photo = document.querySelector('#mapSheetBody .sheetPhoto');
+  if(photo && photo.id.startsWith('sheetPhoto-')) hydratePlaceSheet(photo.id.slice('sheetPhoto-'.length));
+}
 function closeSheet(){ const el=document.getElementById('mapSheet'); if(el) el.classList.remove('show'); }
 document.getElementById('mapSheetClose').onclick=()=>document.getElementById('mapSheet').classList.remove('show');
 
@@ -4418,7 +5090,7 @@ function renderExpenses(){
     owesEl.innerHTML=''; listEl.innerHTML=''; setEl.innerHTML='';
     return;
   }
-  if(expLoading){ dash.innerHTML='<p class="screenSub">Loading expenses...</p>'; owesEl.innerHTML=''; listEl.innerHTML=''; setEl.innerHTML=''; return; }
+  if(expLoading){ dash.innerHTML=skeletonCards(3, true); owesEl.innerHTML=skeletonCards(2); listEl.innerHTML=''; setEl.innerHTML=''; return; }
   if(expError){
     dash.innerHTML=emptyBlock(expError,'Check your connection and try again.',
       '<button class="pillBtn" onclick="loadExpenses(true)">Try again</button>');
@@ -5356,9 +6028,22 @@ document.getElementById('backBtn').onclick=()=>document.getElementById('msgWrap'
   on('wrSaveBtn', saveWrappedImage);
   const year=document.getElementById('wrYearSelect');
   if(year) year.onchange=()=>loadWrapped(true);
-  on('spAgainBtn', ()=>loadSurprise(true));
+  on('diceBtn', rollDice);
+  on('spAgainBtn', rollDice);
   const dist=document.getElementById('spDistrictSelect');
   if(dist) dist.onchange=()=>loadSurprise(true);
+  // The sign-in screen's Admin button. It marks the next sign-in as an
+  // operator sign-in, so enterApp lands on the dashboard; it grants nothing.
+  on('authAdminBtn', ()=>{
+    adminSignInRequested = true;
+    const card = document.querySelector('.authCard');
+    if(card) card.classList.add('adminMode');
+    const note = document.getElementById('authAdminNote');
+    if(note) note.hidden = false;
+    const email = document.getElementById('fEmail');
+    if(email) email.focus();
+    toast('Sign in with your administrator account');
+  });
   on('adAddBtn', ()=>openPartnerForm(null));
   on('adRefreshBtn', ()=>loadAdmin(true));
   // Swipe between Wrapped slides on touch devices.
@@ -5433,6 +6118,14 @@ function renderWrappedSummary(data){
   const head = data.partialYear
     ? `<p class="screenSub" style="margin-bottom:16px;">You joined partway through ${data.year}, so this covers the part of the year you were here.</p>`
     : '';
+  if(withData.length === 0){
+    box.innerHTML = `<div class="wrNone">
+      <h3>No wrap for ${escHtml(String(data.year))}.</h3>
+      <p>Nothing was recorded for you in ${escHtml(String(data.year))}. Review a place, join a plan or message someone, and your wrap builds itself from that.</p>
+    </div>`;
+    if(open) open.disabled = true;
+    return;
+  }
   if(!data.hasEnough){
     box.innerHTML = head + `<div class="emptyState">
       <p class="lead">There is not much to wrap up yet.</p>
@@ -5634,21 +6327,92 @@ function wrapCanvasText(c, text, x, y, maxWidth, lineHeight){
 ========================================================= */
 var surpriseState = null;
 
-function showSurpriseIfDeckEmpty(){
+/* Surprise me used to appear only once the deck was exhausted. It is now on
+   demand, from the dice at the top of the screen, so it is reachable the
+   moment the screen opens. */
+function showSurpriseIfDeckEmpty(){ /* retained as a no-op: the dice controls this now */ }
+
+var diceRolling = false;
+async function rollDice(){
+  if(diceRolling) return;
   const wrap = document.getElementById('spWrap');
+  const btn = document.getElementById('diceBtn');
+  const face = btn ? btn.querySelector('.diceFace') : null;
   if(!wrap) return;
-  // renderStack draws a placeholder card when the deck is finished, so the
-  // presence of a .swipe-card means nothing. The deck array is the truth.
-  const empty = (typeof deck === 'undefined') || deck.length === 0;
-  wrap.hidden = !empty;
-  if(empty && !surpriseState && backendAvailable && currentUser) loadSurprise(false);
+  diceRolling = true;
+  wrap.hidden = false;
+  if(btn) btn.disabled = true;
+  if(face) face.classList.add('rolling');
+  // A skeleton stands in while the request is in flight, so the screen never
+  // sits blank — the roll and the fetch run together, not one after the other.
+  document.getElementById('spResult').innerHTML = surpriseSkeleton();
+  wrap.scrollIntoView({ behavior:'smooth', block:'nearest' });
+  const started = Date.now();
+  await loadSurprise(true);
+  // Let the roll finish even if the answer came back instantly.
+  const left = 620 - (Date.now() - started);
+  if(left > 0) await new Promise(r=>setTimeout(r, left));
+  if(face) face.classList.remove('rolling');
+  if(btn) btn.disabled = false;
+  diceRolling = false;
+}
+/* A shimmering stand-in while a screen's data is in flight. Shown instead of
+   a blank panel or the word "Loading", so the interface reads as working. */
+function skeletonCards(count, wide){
+  let out = '';
+  for(let i=0;i<count;i++){
+    out += `<div class="skCard skeleton" aria-hidden="true">
+      <div class="skHead"><span class="skCircle"></span><div>
+        <div class="skLine w60"></div><div class="skLine w40" style="margin-bottom:0"></div>
+      </div></div>
+      ${wide?'<div class="skLine w80"></div>':''}
+      <div class="skRow"><span class="skPill"></span><span class="skPill"></span></div>
+    </div>`;
+  }
+  return out;
+}
+function surpriseSkeleton(){
+  return `<article class="spCard skeleton" aria-hidden="true">
+    <div class="spBand sk"></div>
+    <div class="spBody">
+      <div class="skLine w60 tall"></div>
+      <div class="skLine w40"></div>
+      <div class="skRow"><span class="skPill"></span><span class="skPill"></span><span class="skPill"></span></div>
+      <div class="skBlock"></div>
+    </div>
+  </article>`;
+}
+
+/* The cuisine filter asked for: cafe, lunch, dinner and so on. These are the
+   kinds an operator actually tags a partner with, and "Any" is the default so
+   nothing is hidden by a filter the member did not set. */
+const SURPRISE_KINDS = ['Any','Cafe','Breakfast','Lunch','Dinner','Dessert','Bar'];
+var surpriseKind = 'Any';
+function buildCuisineRow(){
+  const row = document.getElementById('cuisineRow');
+  if(!row || row.children.length) return;
+  SURPRISE_KINDS.forEach(k=>{
+    const b = document.createElement('button');
+    b.className = 'chip' + (k===surpriseKind ? ' active' : '');
+    b.textContent = k;
+    b.onclick = ()=>{
+      surpriseKind = k;
+      row.querySelectorAll('.chip').forEach(c=>c.classList.remove('active'));
+      b.classList.add('active');
+      if(!document.getElementById('spWrap').hidden) rollDice();
+    };
+    row.appendChild(b);
+  });
 }
 
 async function loadSurprise(force){
   if(!backendAvailable || !currentUser) return;
   const select = document.getElementById('spDistrictSelect');
   const district = select && select.value ? select.value : '';
-  const r = await apiCallRaw('/api/surprise' + (district?('?district='+encodeURIComponent(district)):''),
+  const query = new URLSearchParams();
+  if(district) query.set('district', district);
+  if(surpriseKind && surpriseKind !== 'Any') query.set('kind', surpriseKind);
+  const r = await apiCallRaw('/api/surprise' + (query.toString() ? '?'+query : ''),
                              { method:'GET', fresh:true });
   if(!(r.reachable && r.json && r.json.success)){
     const box=document.getElementById('spResult');
@@ -5724,44 +6488,210 @@ function renderSurprise(data){
 }
 
 /* =========================================================
+   POINTS
+
+   The balance and the breakdown come straight from /api/points,
+   which counts real rows. Nothing here adds up anything of its
+   own, and the screen does not name a reward, because what a tier
+   is worth has not been decided yet — saying otherwise would be a
+   promise the app cannot keep.
+========================================================= */
+var pointsData = null;
+async function loadPoints(force){
+  if(!backendAvailable || !currentUser) return;
+  const box = document.getElementById('profPoints');
+  if(box && !pointsData) box.innerHTML = skeletonCards(1, true);
+  const r = await apiCallRaw('/api/points', { method:'GET', fresh: !!force });
+  if(!(r.reachable && r.json && r.json.success)){ if(box) box.innerHTML=''; return; }
+  pointsData = r.json.data;
+  renderPoints();
+}
+function renderPoints(){
+  const box = document.getElementById('profPoints');
+  if(!box || !pointsData) return;
+  const d = pointsData;
+  const rows = d.lines.length
+    ? d.lines.map(l=>`<div class="pointsRow">
+         <span>${escHtml(l.label)} &times; ${l.count}</span><b>${l.points.toLocaleString()}</b>
+       </div>`).join('')
+    : `<div class="pointsRow"><span>Nothing earned yet. Reviews are worth the most.</span><b>0</b></div>`;
+  box.innerHTML = `
+    <div class="pointsCard">
+      <div class="pointsNum">${d.total.toLocaleString()}</div>
+      <div class="pointsBody">
+        <h4>Points</h4>
+        <p>${escHtml(d.note)}</p>
+        <div class="pointsMeter" role="img" aria-label="${d.towardsNext} of ${d.tierSize} points towards the next tier">
+          <i style="width:${Math.max(2, d.progress)}%"></i>
+        </div>
+        <p style="margin-top:7px;">${d.remaining.toLocaleString()} more to the next tier${d.tiersEarned?` &middot; ${d.tiersEarned} reached`:''}.</p>
+      </div>
+    </div>
+    <div class="pointsLedger">${rows}</div>`;
+}
+
+/* =========================================================
    ADMIN — PARTNER RESTAURANTS
 
    Visible only to an admin, and every call below is refused by
    the server for anyone else regardless of what the client does.
 ========================================================= */
 var adminIsAdmin = false;
+var adminSignInRequested = false;
 var adminPartners = [];
 var adminDistricts = [];
 
+/* Admin is no longer anywhere in the member navigation. It is reached only
+   from the Admin button on the sign-in screen, so a member never sees it at
+   all. The server still checks every admin route independently - the entry
+   point moving is presentation, not security. */
 async function checkAdmin(){
   if(!backendAvailable || !currentUser) return;
   const r = await apiCallRaw('/api/admin/me', { method:'GET' });
   adminIsAdmin = !!(r.reachable && r.json && r.json.success && r.json.data.isAdmin);
-  if(!adminIsAdmin) return;
-  if(document.querySelector('.navItem[data-screen="admin"]')) return;
-  // Add the entry to the sidebar and the mobile drawer alike.
-  const side=document.getElementById('sidenav');
-  if(side) side.appendChild(buildNavButton(NAV_ADMIN));
-  const moreList=document.getElementById('moreList');
-  if(moreList){
-    const b=document.createElement('button'); b.className='moreItem';
-    b.innerHTML=`<span class="ic">${icon(NAV_ADMIN.ic)}</span><span>${NAV_ADMIN.label}</span>`;
-    b.onclick=()=>{ switchScreen('admin'); closeMoreDrawer(); };
-    moreList.appendChild(b);
-  }
+  document.querySelectorAll('.navItem[data-screen="admin"]').forEach(el=>el.remove());
 }
+
+/* The dashboard. Three panels: what is live, who the partners are, and the
+   global settings. Nothing here can show one member's activity, because no
+   endpoint behind it returns one. */
+var adOverview = null;
+var adTab = 'running';
 
 async function loadAdmin(force){
   if(!adminIsAdmin) return;
-  const r = await apiCallRaw('/api/admin/partners', { method:'GET', fresh:!!force });
-  const box = document.getElementById('adList');
-  if(!box) return;
-  if(!(r.reachable && r.json && r.json.success)){
-    box.innerHTML = `<div class="emptyState"><p class="lead">Could not load partners.</p><p>Check your connection and press Refresh.</p></div>`;
-    return;
+  const ov = document.getElementById('adOverview');
+  if(ov && !adOverview) ov.innerHTML = skeletonCards(2, true);
+  const [o, p] = await Promise.all([
+    apiCallRaw('/api/admin/overview', { method:'GET', fresh:!!force }),
+    apiCallRaw('/api/admin/partners', { method:'GET', fresh:!!force })
+  ]);
+  if(o.reachable && o.json && o.json.success) adOverview = o.json.data;
+  if(p.reachable && p.json && p.json.success){
+    adminPartners = p.json.data.partners || [];
+    adminDistricts = p.json.data.districts || [];
   }
-  adminPartners = r.json.data.partners || [];
-  adminDistricts = r.json.data.districts || [];
+  renderAdminOverview();
+  renderAdminTabs();
+  renderAdminPanel();
+}
+
+function statTile(value, label, detail){
+  return `<div class="adStat">
+    <div class="adStatN">${escHtml(String(value))}</div>
+    <div class="adStatL">${escHtml(label)}</div>
+    ${detail?`<div class="adStatD">${escHtml(detail)}</div>`:''}
+  </div>`;
+}
+
+function renderAdminOverview(){
+  const box = document.getElementById('adOverview');
+  if(!box) return;
+  if(!adOverview){ box.innerHTML = `<div class="emptyState"><p class="lead">Could not load the dashboard.</p></div>`; return; }
+  const d = adOverview;
+  const rev = d.adRevenue.length
+    ? d.adRevenue.map(r=>`${r.currency} ${(r.monthlyMinor/100).toLocaleString(undefined,{minimumFractionDigits:2})}`).join(' + ')
+    : '—';
+  box.innerHTML = `
+    <div class="adStats">
+      ${statTile(d.venues.active + ' / ' + d.venues.total, 'Partners active', d.venues.advertising + ' on the advertisement tier')}
+      ${statTile(rev, 'Recurring, per month', d.adRevenue.length ? 'From active advertisement tiers' : 'No active advertisement billing yet')}
+      ${statTile(d.members.total.toLocaleString(), 'Members', '+' + d.members.joined_30 + ' in the last 30 days')}
+      ${statTile(d.reviews.total.toLocaleString(), 'Reviews', d.reviews.written + ' written · ' + d.reviews.avg_rating + ' average')}
+      ${statTile(d.content.upcoming_events, 'Upcoming events', d.content.plans + ' plans · ' + d.content.groups + ' groups')}
+      ${statTile(d.content.places.toLocaleString(), 'Places in the catalogue', 'Seeded plus member-added')}
+    </div>
+    <p class="adPrivacy"><span data-icon="shield"></span>${escHtml(d.privacyNote)}</p>`;
+  box.querySelectorAll('[data-icon]').forEach(el=>{ el.innerHTML = icon(el.dataset.icon, 15); });
+}
+
+const AD_TABS = [
+  { id:'running',  label:'What is running' },
+  { id:'partners', label:'Partners' },
+  { id:'settings', label:'Settings' }
+];
+function renderAdminTabs(){
+  const box = document.getElementById('adTabs');
+  if(!box) return;
+  box.innerHTML = AD_TABS.map(t=>
+    `<button class="chip${t.id===adTab?' active':''}" data-adtab="${t.id}">${escHtml(t.label)}</button>`).join('');
+  box.querySelectorAll('[data-adtab]').forEach(b=> b.onclick=()=>{ adTab=b.dataset.adtab; renderAdminTabs(); renderAdminPanel(); });
+}
+
+function renderAdminPanel(){
+  const box = document.getElementById('adPanel');
+  if(!box || !adOverview) return;
+  if(adTab === 'running') return renderAdRunning(box);
+  if(adTab === 'settings') return renderAdSettings(box);
+  return renderAdPartners(box);
+}
+
+function renderAdRunning(box){
+  const d = adOverview;
+  const districts = d.districts.length
+    ? `<table class="adTable"><thead><tr><th>District</th><th>Partners</th><th>Advertising</th><th>Reviews</th></tr></thead><tbody>`
+      + d.districts.map(r=>`<tr><td>${escHtml(r.district)}</td><td>${r.partners}</td><td>${r.advertising}</td><td>${r.reviews}</td></tr>`).join('')
+      + `</tbody></table>`
+    : `<div class="emptyState"><p>No partners in any district yet.</p></div>`;
+  const top = d.topPartners.length
+    ? `<table class="adTable"><thead><tr><th>Restaurant</th><th>District</th><th>Tier</th><th>Times suggested</th></tr></thead><tbody>`
+      + d.topPartners.map(r=>`<tr><td>${escHtml(r.name)}${r.is_active?'':' <span class="adOff">Inactive</span>'}</td><td>${escHtml(r.district||'—')}</td><td>${r.tier==='advertisement'?'<span class="adTier">Advertisement</span>':'Normal'}</td><td>${r.impressions}</td></tr>`).join('')
+      + `</tbody></table>`
+    : `<div class="emptyState"><p>Nothing has been suggested yet.</p></div>`;
+  box.innerHTML = `
+    <section class="homeSection"><div class="homeSectionHead"><h3>Where your partners are</h3></div>${districts}</section>
+    <section class="homeSection"><div class="homeSectionHead"><h3>Most suggested</h3></div>
+      <p class="screenSub" style="margin-bottom:12px;">How often each restaurant has been put in front of a member. A venue figure, not a person's.</p>
+      ${top}</section>`;
+}
+
+function renderAdSettings(box){
+  const tier = Number((adOverview.settings||{}).points_tier || 15000);
+  box.innerHTML = `
+    <section class="homeSection">
+      <div class="homeSectionHead"><h3>Points</h3></div>
+      <p class="screenSub" style="margin-bottom:14px;">Applies to everyone at once. There is no per-member setting here and no way to change one person's balance.</p>
+      <div class="formRow" style="max-width:320px;">
+        <label for="adTier">Points needed for a reward tier</label>
+        <input id="adTier" type="number" min="100" step="500" value="${tier}">
+      </div>
+      <button class="pillBtn primary" id="adTierSave">Save</button>
+      <p id="adSetMsg" class="adSetMsg" hidden></p>
+    </section>
+    <section class="homeSection">
+      <div class="homeSectionHead"><h3>Billing</h3></div>
+      <p class="screenSub">The advertisement tier carries a recurring monthly price, set per restaurant on its own card under Partners. Nothing is charged by this dashboard &mdash; payment runs through the provider, and a partner only shows as billing-active once the provider confirms it.</p>
+    </section>`;
+  const save = document.getElementById('adTierSave');
+  save.onclick = async ()=>{
+    const msg = document.getElementById('adSetMsg');
+    const value = document.getElementById('adTier').value;
+    save.disabled = true;
+    const r = await apiCallRaw('/api/admin/settings/points_tier', { method:'PATCH', body: JSON.stringify({ value }) });
+    save.disabled = false;
+    msg.hidden = false;
+    if(r.reachable && r.json && r.json.success){
+      msg.className = 'adSetMsg ok';
+      msg.textContent = `Saved. Every member now needs ${Number(value).toLocaleString()} points for a tier.`;
+      loadAdmin(true);
+    } else {
+      msg.className = 'adSetMsg bad';
+      msg.textContent = (r.json && r.json.error && r.json.error.message) || 'Could not save that.';
+    }
+  };
+}
+
+function renderAdPartners(box){
+  box.innerHTML = `
+    <div class="districtBar">
+      <span class="districtBarLabel">Partners</span>
+      <button class="pillBtn primary" id="adAddBtn2">Add a restaurant</button>
+      <button class="pillBtn" id="adRefreshBtn2"><span data-icon="refresh"></span>Refresh</button>
+    </div>
+    <div id="adList"></div>`;
+  box.querySelectorAll('[data-icon]').forEach(el=>{ el.innerHTML = icon(el.dataset.icon, 15); });
+  document.getElementById('adAddBtn2').onclick = ()=>openPartnerForm(null);
+  document.getElementById('adRefreshBtn2').onclick = ()=>loadAdmin(true);
   renderAdmin();
 }
 
@@ -7246,11 +8176,14 @@ async function respondToNotification(requestId, action){
   else toast((result.json && result.json.error && result.json.error.message) || 'Could not update request');
 }
 renderNotifs();
-document.getElementById('notifBtn').onclick=()=>{
-  loadServerNotifs();
+document.getElementById('notifBtn').onclick=async ()=>{
   document.getElementById('notifDrawer').classList.add('show');
   document.getElementById('notifOverlay').classList.add('show');
   const badge=document.getElementById('notifBadge'); if(badge) badge.style.display='none';
+  // Record it as read on the server, not just in this tab, or the next poll
+  // brings the dot straight back.
+  if(backendAvailable) await apiCallRaw('/api/notifications/read', { method:'POST' });
+  loadServerNotifs();
 };
 document.getElementById('notifOverlay').onclick=()=>{
   document.getElementById('notifDrawer').classList.remove('show');
