@@ -270,16 +270,21 @@ async function ensurePlace(place) {
   if (!id) id = hasCoords ? `geo:${latNum.toFixed(5)}:${lngNum.toFixed(5)}` : `place:${crypto.randomBytes(6).toString('hex')}`;
   id = id.slice(0, 180);
   const name = (input(place.name) || id).slice(0, 180);
+  // A Google place id makes this a registered establishment rather than a bare
+  // pin: it is what earns points, and what lets us fetch a real photograph.
+  const googleId = input(place.googlePlaceId || place.google_place_id).slice(0, 255) || null;
   await pool.query(
-    `INSERT INTO places(id,name,address,latitude,longitude,district,category) VALUES($1,$2,$3,$4,$5,$6,$7)
+    `INSERT INTO places(id,name,address,latitude,longitude,district,category,google_place_id)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8)
      ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,
        address=COALESCE(EXCLUDED.address,places.address),
        latitude=COALESCE(EXCLUDED.latitude,places.latitude),
        longitude=COALESCE(EXCLUDED.longitude,places.longitude),
        district=COALESCE(EXCLUDED.district,places.district),
-       category=COALESCE(EXCLUDED.category,places.category)`,
+       category=COALESCE(EXCLUDED.category,places.category),
+       google_place_id=COALESCE(EXCLUDED.google_place_id,places.google_place_id)`,
     [id, name, input(place.address) || null, hasCoords ? latNum : null, hasCoords ? lngNum : null,
-     input(place.district) || null, input(place.category) || null]
+     input(place.district) || null, input(place.category) || null, googleId]
   );
   return id;
 }
@@ -367,6 +372,41 @@ app.post('/api/auth/logout', async (request, response, next) => { try { const to
 app.post('/api/auth/forgot-password', async (request, response, next) => { try { const email = input(request.body.email).toLowerCase(); const user = (await pool.query('SELECT id FROM users WHERE LOWER(email)=$1', [email])).rows[0]; if (!user) return ok(response, { message: 'If that email exists, reset instructions have been created.' }); const token = crypto.randomBytes(32).toString('hex'); await pool.query("INSERT INTO password_reset_tokens(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 hour')", [crypto.createHash('sha256').update(token).digest('hex'), user.id]); return ok(response, { message: 'Reset token created. Connect an email provider before exposing this token to users.', resetToken: token }); } catch (error) { next(error); } });
 app.post('/api/auth/reset-password', async (request, response, next) => { try { const token = input(request.body.token); const password = String(request.body.password || ''); if (password.length < 8) return fail(response, 400, 'Password must be at least 8 characters.'); const hash = crypto.createHash('sha256').update(token).digest('hex'); const row = (await pool.query("SELECT user_id FROM password_reset_tokens WHERE token_hash=$1 AND expires_at>NOW() AND used_at IS NULL", [hash])).rows[0]; if (!row) return fail(response, 400, 'Reset token is invalid or expired.'); await pool.query('UPDATE users SET password_hash=$1 WHERE id=$2', [await require('./auth').hashPassword(password), row.user_id]); await pool.query('UPDATE password_reset_tokens SET used_at=NOW() WHERE token_hash=$1', [hash]); return ok(response); } catch (error) { next(error); } });
 app.get('/api/auth/me', requireUser, (request, response) => ok(response, { user: publicUser(request.user) }));
+
+/* Public on purpose: a place photograph is not private, and requiring a
+   session made every <img> depend on a cookie reaching a background-image
+   request. That is why photographs were not loading. */
+app.get('/api/places/:placeId/photo', async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    if (!PLACES_KEY) {
+      response.setHeader('Cache-Control', 'public, max-age=3600');
+      return fail(response, 404, 'No photo service is configured, so this place has no photograph. Set GOOGLE_PLACES_KEY to enable real photos.');
+    }
+    const place = await lookupPlace(row);
+    if (!place.photo_ref) {
+      response.setHeader('Cache-Control', 'public, max-age=86400');
+      return fail(response, 404, 'Google has no photograph for this place.');
+    }
+    const width = Math.min(Math.max(Number(request.query.w) || 640, 120), 1200);
+    const upstream = await fetch(
+      'https://maps.googleapis.com/maps/api/place/photo'
+      + '?maxwidth=' + width
+      + '&photo_reference=' + encodeURIComponent(place.photo_ref)
+      + '&key=' + encodeURIComponent(PLACES_KEY),
+      { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+    if (!upstream.ok) return fail(response, 404, 'That photograph could not be fetched.');
+    const type = upstream.headers.get('content-type') || 'image/jpeg';
+    if (!/^image\//.test(type)) return fail(response, 404, 'That photograph could not be fetched.');
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    response.setHeader('Content-Type', type);
+    response.setHeader('Cache-Control', 'public, max-age=604800');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    if (place.photo_attribution) response.setHeader('X-Photo-Attribution', String(place.photo_attribution).replace(/[\r\n]/g, ' ').slice(0, 300));
+    return response.end(buffer);
+  } catch (error) { next(error); }
+});
 
 app.use('/api', requireUser);
 app.get('/api/users/search', async (request, response, next) => { try { const q = `%${input(request.query.q).toLowerCase()}%`; const rows = (await pool.query(`SELECT ${userQueryFields()} FROM users WHERE id<>$1 AND (LOWER(username) LIKE $2 OR LOWER(display_name) LIKE $2) ORDER BY username LIMIT 20`, [request.user.id, q])).rows; return ok(response, { users: rows.map(publicUser) }); } catch (error) { next(error); } });
@@ -2450,8 +2490,8 @@ async function bootstrapAdmin() {
    keep.
    ============================================================ */
 const POINT_RULES = [
-  { key: 'review_written', label: 'Review with something written', points: 500 },
-  { key: 'rating_only',    label: 'Rating without a review',       points: 100 },
+  { key: 'review_written', label: 'Review of a listed place, with words', points: 500 },
+  { key: 'rating_only',    label: 'Rating of a listed place',             points: 100 },
   { key: 'option_added',   label: 'Suggestion added to a plan',    points: 150 },
   { key: 'event_posted',   label: 'Event you posted',               points: 300 },
   { key: 'plan_created',   label: 'Plan you started',               points: 200 },
@@ -2474,8 +2514,10 @@ app.get('/api/points', requireUser, async (request, response, next) => {
     const me = request.user.id;
     const counts = (await pool.query(
       `SELECT
-         (SELECT COUNT(*) FROM place_ratings WHERE user_id=$1 AND length(btrim(review))>0)::int AS review_written,
-         (SELECT COUNT(*) FROM place_ratings WHERE user_id=$1 AND length(btrim(review))=0)::int AS rating_only,
+         (SELECT COUNT(*) FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+           WHERE r.user_id=$1 AND length(btrim(r.review))>0 AND pl.google_place_id IS NOT NULL)::int AS review_written,
+         (SELECT COUNT(*) FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+           WHERE r.user_id=$1 AND length(btrim(r.review))=0 AND pl.google_place_id IS NOT NULL)::int AS rating_only,
          (SELECT COUNT(*) FROM outing_options WHERE added_by=$1)::int AS option_added,
          (SELECT COUNT(*) FROM events WHERE created_by=$1)::int AS event_posted,
          (SELECT COUNT(*) FROM outings WHERE created_by=$1)::int AS plan_created,
@@ -2506,7 +2548,7 @@ app.get('/api/points', requireUser, async (request, response, next) => {
       // What earns points is stated; what the tier is worth is not, because
       // that has not been decided.
       rules: POINT_RULES.map(rule => ({ label: rule.label, points: rule.points })),
-      note: 'Points come from what you contribute — reviews count for the most. Rewards are being worked out.'
+      note: 'Points come from what you contribute. Reviews count for the most, and only count for a place that is listed on Google Maps — a bare pin earns nothing. Rewards are being worked out.'
     });
   } catch (error) { next(error); }
 });
@@ -2674,6 +2716,30 @@ async function lookupPlace(row) {
   if (fresh) return row;
   const query = [row.name, row.address, row.district].filter(Boolean).join(', ');
   try {
+    // When the place already carries a Google id - because a member chose it
+    // from Google's own suggestions - go straight to details. No guessing.
+    if (row.google_place_id) {
+      const details = await googleJson(
+        'https://maps.googleapis.com/maps/api/place/details/json'
+        + '?place_id=' + encodeURIComponent(row.google_place_id)
+        + '&fields=photos,address_components,vicinity'
+        + '&key=' + encodeURIComponent(PLACES_KEY));
+      const result = details && details.result;
+      let photoRef = null, attribution = null, area = null, region = null;
+      if (result) {
+        const photo = result.photos && result.photos[0];
+        if (photo) { photoRef = photo.photo_reference || null; attribution = (photo.html_attributions || [])[0] || null; }
+        const components = result.address_components || [];
+        const pick = type => { const hit = components.find(c => (c.types || []).includes(type)); return hit ? hit.long_name : null; };
+        area = pick('sublocality_level_1') || pick('sublocality') || pick('neighborhood') || result.vicinity || null;
+        region = pick('administrative_area_level_1') || null;
+      }
+      const saved = (await pool.query(
+        `UPDATE places SET photo_ref=COALESCE($2,photo_ref), photo_attribution=COALESCE($3,photo_attribution),
+                           area=COALESCE($4,area), region=COALESCE($5,region), lookup_at=NOW()
+          WHERE id=$1 RETURNING *`, [row.id, photoRef, attribution, area, region])).rows[0];
+      return saved || row;
+    }
     const find = await googleJson(
       'https://maps.googleapis.com/maps/api/place/findplacefromtext/json'
       + '?input=' + encodeURIComponent(query)
@@ -2724,38 +2790,6 @@ async function lookupPlace(row) {
 /* The photograph itself. Streamed through the server so the key never reaches
    a browser. 404 when there genuinely is no photograph, which the interface
    renders as a placeholder rather than as a borrowed picture. */
-app.get('/api/places/:placeId/photo', async (request, response, next) => {
-  try {
-    const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
-    if (!row) return fail(response, 404, 'No such place.');
-    if (!PLACES_KEY) {
-      response.setHeader('Cache-Control', 'public, max-age=3600');
-      return fail(response, 404, 'No photo service is configured, so this place has no photograph. Set GOOGLE_PLACES_KEY to enable real photos.');
-    }
-    const place = await lookupPlace(row);
-    if (!place.photo_ref) {
-      response.setHeader('Cache-Control', 'public, max-age=86400');
-      return fail(response, 404, 'Google has no photograph for this place.');
-    }
-    const width = Math.min(Math.max(Number(request.query.w) || 640, 120), 1200);
-    const upstream = await fetch(
-      'https://maps.googleapis.com/maps/api/place/photo'
-      + '?maxwidth=' + width
-      + '&photo_reference=' + encodeURIComponent(place.photo_ref)
-      + '&key=' + encodeURIComponent(PLACES_KEY),
-      { redirect: 'follow', signal: AbortSignal.timeout(8000) });
-    if (!upstream.ok) return fail(response, 404, 'That photograph could not be fetched.');
-    const type = upstream.headers.get('content-type') || 'image/jpeg';
-    if (!/^image\//.test(type)) return fail(response, 404, 'That photograph could not be fetched.');
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    response.setHeader('Content-Type', type);
-    response.setHeader('Cache-Control', 'public, max-age=604800');
-    response.setHeader('X-Content-Type-Options', 'nosniff');
-    if (place.photo_attribution) response.setHeader('X-Photo-Attribution', String(place.photo_attribution).replace(/[\r\n]/g, ' ').slice(0, 300));
-    return response.end(buffer);
-  } catch (error) { next(error); }
-});
-
 /* Where a place is, in words. Used by a pin so it can show the area and the
    state instead of a pair of numbers. */
 app.get('/api/places/:placeId/where', requireUser, async (request, response, next) => {
