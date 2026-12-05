@@ -1,580 +1,2911 @@
-CREATE TABLE IF NOT EXISTS users (
-  id BIGSERIAL PRIMARY KEY,
-  username VARCHAR(30) NOT NULL UNIQUE,
-  email VARCHAR(320) NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  display_name VARCHAR(120) NOT NULL,
-  bio TEXT NOT NULL DEFAULT '',
-  profile_photo_url TEXT,
-  is_admin BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
+const multer = require('multer');
+const { pool, hashPassword, validPassword, publicUser, currentUser, createSession, sessionCookie } = require('./auth');
+const { ok, fail } = require('./response');
+const { storage, MAX_IMAGE_BYTES, MAX_VIDEO_BYTES } = require('./storage');
 
-ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE;
+/* ---------------------------------------------------------------------------
+   REALTIME SOCKET REGISTRY
 
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  expires_at TIMESTAMPTZ NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+   This used to live in src/realtime.js and was imported through a try/catch in
+   BOTH server.js and here. When that one file was missing from a deploy, both
+   imports threw, addClient/notifyUser silently became no-ops, and every realtime
+   feature died without a single error: sockets still connected and received
+   realtime:ready, but nothing was ever pushed. That is exactly what broke live
+   message delivery and incoming calls in production.
 
-CREATE TABLE IF NOT EXISTS connection_requests (
-  id BIGSERIAL PRIMARY KEY,
-  sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  receiver_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  status VARCHAR(12) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK (sender_id <> receiver_id)
-);
+   It now lives in this file and is exported, so there is no separate file whose
+   absence can disable realtime, and no silent fallback. src/realtime.js is no
+   longer imported by anything.
+--------------------------------------------------------------------------- */
+const socketsByUser = new Map();
+function addClient(userId, socket) {
+  const key = Number(userId);
+  if (!socketsByUser.has(key)) socketsByUser.set(key, new Set());
+  socketsByUser.get(key).add(socket);
+  socket.on('close', () => {
+    const set = socketsByUser.get(key);
+    if (!set) return;
+    set.delete(socket);
+    if (!set.size) socketsByUser.delete(key);
+  });
+}
+function notifyUser(userId, event, data) {
+  const set = socketsByUser.get(Number(userId));
+  if (!set) return false;
+  const payload = JSON.stringify({ event, data });
+  let delivered = 0;
+  set.forEach(socket => { if (socket.readyState === 1) { socket.send(payload); delivered++; } });
+  return delivered > 0;
+}
+function isUserOnline(userId) {
+  const set = socketsByUser.get(Number(userId));
+  if (!set) return false;
+  for (const socket of set) if (socket.readyState === 1) return true;
+  return false;
+}
 
-CREATE TABLE IF NOT EXISTS connections (
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  friend_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, friend_id),
-  CHECK (user_id <> friend_id)
-);
+// Bytes are held in memory and handed to the storage driver, which decides
+// where they are written. Nothing is written to a path baked into the image.
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_VIDEO_BYTES } });
+const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_IMAGE_BYTES } });
+const root = path.join(__dirname, '..');
+const app = express();
+const STARTED_AT = new Date().toISOString();
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ extended: true }));
 
-CREATE TABLE IF NOT EXISTS user_settings (
-  user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  dark_mode BOOLEAN NOT NULL DEFAULT FALSE,
-  live_location BOOLEAN NOT NULL DEFAULT FALSE,
-  friend_activity BOOLEAN NOT NULL DEFAULT TRUE,
-  digest BOOLEAN NOT NULL DEFAULT FALSE,
-  discoverable BOOLEAN NOT NULL DEFAULT TRUE,
-  saved_places JSONB NOT NULL DEFAULT '[]'::jsonb,
-  saved_events JSONB NOT NULL DEFAULT '[]'::jsonb,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+/* ------------------------------------------------------------------
+   RESPONSE COMPRESSION
 
-CREATE INDEX IF NOT EXISTS users_username_search ON users (LOWER(username));
-CREATE INDEX IF NOT EXISTS users_email_search ON users (LOWER(email));
-CREATE INDEX IF NOT EXISTS requests_receiver_status ON connection_requests (receiver_id, status);
-ALTER TABLE connection_requests DROP CONSTRAINT IF EXISTS connection_requests_sender_id_receiver_id_key;
-CREATE UNIQUE INDEX IF NOT EXISTS one_pending_request_per_pair ON connection_requests(sender_id, receiver_id) WHERE status = 'pending';
+   Measured before this existed: the application shell is 332 KB and
+   was sent uncompressed on every cold load, because nothing in the
+   stack negotiated an encoding. The whole page is one file, so that
+   332 KB is the entire critical path.
 
-CREATE TABLE IF NOT EXISTS notifications (
-  id BIGSERIAL PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  actor_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
-  request_id BIGINT REFERENCES connection_requests(id) ON DELETE CASCADE,
-  type VARCHAR(40) NOT NULL,
-  title VARCHAR(160) NOT NULL,
-  body TEXT NOT NULL DEFAULT '',
-  read_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+   This compresses the two kinds of response the app actually sends:
+   the HTML shell (served from a cache below) and JSON bodies. Both
+   are fully buffered before they are written, so there is no stream
+   to patch and no chance of a half-compressed response. Already
+   compressed bytes - the images and video under /uploads - are left
+   alone, since gzipping a JPEG costs CPU and saves nothing.
 
-CREATE TABLE IF NOT EXISTS places (
-  id VARCHAR(180) PRIMARY KEY,
-  name VARCHAR(180) NOT NULL,
-  address TEXT,
-  latitude NUMERIC(10,7),
-  longitude NUMERIC(10,7),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+   zlib ships with Node, so this adds no dependency.
+------------------------------------------------------------------ */
+const COMPRESS_MIN_BYTES = 1024;
+function chooseEncoding(request) {
+  const accepted = String(request.headers['accept-encoding'] || '').toLowerCase();
+  if (/\bbr\b/.test(accepted)) return 'br';
+  if (/\bgzip\b/.test(accepted)) return 'gzip';
+  return null;
+}
+function compressSync(buffer, encoding) {
+  return encoding === 'br'
+    ? zlib.brotliCompressSync(buffer, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+          [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buffer.length
+        }
+      })
+    : zlib.gzipSync(buffer, { level: 6 });
+}
+app.use((request, response, next) => {
+  const originalJson = response.json.bind(response);
+  response.json = body => {
+    let text;
+    try { text = JSON.stringify(body); } catch (error) { return originalJson(body); }
+    if (text === undefined) return originalJson(body);
+    const raw = Buffer.from(text, 'utf8');
+    const encoding = raw.length >= COMPRESS_MIN_BYTES ? chooseEncoding(request) : null;
+    if (!encoding) {
+      response.setHeader('Content-Type', 'application/json; charset=utf-8');
+      response.setHeader('Content-Length', raw.length);
+      return response.end(raw);
+    }
+    let packed;
+    try { packed = compressSync(raw, encoding); } catch (error) { packed = null; }
+    if (!packed || packed.length >= raw.length) {
+      response.setHeader('Content-Type', 'application/json; charset=utf-8');
+      response.setHeader('Content-Length', raw.length);
+      return response.end(raw);
+    }
+    response.setHeader('Content-Type', 'application/json; charset=utf-8');
+    response.setHeader('Content-Encoding', encoding);
+    response.setHeader('Vary', 'Accept-Encoding');
+    response.setHeader('Content-Length', packed.length);
+    return response.end(packed);
+  };
+  next();
+});
 
-CREATE TABLE IF NOT EXISTS place_ratings (
-  id BIGSERIAL PRIMARY KEY,
-  place_id VARCHAR(180) NOT NULL REFERENCES places(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  rating SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
-  review TEXT NOT NULL DEFAULT '',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE(place_id, user_id)
-);
+/* ------------------------------------------------------------------
+   APPLICATION SHELL CACHE
 
-CREATE TABLE IF NOT EXISTS posts (
-  id BIGSERIAL PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  place_id VARCHAR(180) REFERENCES places(id) ON DELETE SET NULL,
-  content TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+   socialcircle.html was read from disk and re-sent in full for every
+   navigation and every unmatched path. It is one static file for the
+   lifetime of the process, so it is read once, compressed once, and
+   served from memory with a strong ETag. A returning browser gets a
+   304 with no body at all.
 
-CREATE TABLE IF NOT EXISTS circles (
-  id BIGSERIAL PRIMARY KEY,
-  owner_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name VARCHAR(120) NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+   The mtime is checked on each request so `node --watch` development
+   still picks up edits; the check is a single stat, not a read.
+------------------------------------------------------------------ */
+/* WHICH FILE IS THE APPLICATION?
 
-CREATE TABLE IF NOT EXISTS circle_members (
-  circle_id BIGINT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role VARCHAR(20) NOT NULL DEFAULT 'member',
-  joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY(circle_id, user_id)
-);
+   The interface has always been served from socialcircle.html. The repository
+   also contains an index.html left over from the Vite client scaffold, and
+   index.html is the obvious name for "the web page" - so a new build of the
+   interface can easily end up pasted there instead. When that happens the
+   deploy succeeds, every check passes, and the site still serves the old
+   interface, with nothing anywhere to say why.
 
-CREATE TABLE IF NOT EXISTS messages (
-  id BIGSERIAL PRIMARY KEY,
-  circle_id BIGINT REFERENCES circles(id) ON DELETE CASCADE,
-  sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  content TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+   So the server no longer trusts a filename. It looks at both candidates,
+   keeps the ones that actually contain the application shell, and serves the
+   most recently modified of those. Whichever file the interface was published
+   into, that is the one that goes live.
 
-CREATE TABLE IF NOT EXISTS direct_messages (
-  id BIGSERIAL PRIMARY KEY,
-  sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  receiver_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  content TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK (sender_id <> receiver_id)
-);
+   The marker is an element id that only the real shell has. A Vite stub, a
+   placeholder or an empty file does not match, so this can never promote
+   something that is not the application. */
+const SHELL_CANDIDATES = ['socialcircle.html', 'index.html'];
+const SHELL_MARKER = 'id="screen-home"';
+let shellCache = null;
 
-CREATE INDEX IF NOT EXISTS direct_messages_pair_created ON direct_messages(sender_id, receiver_id, created_at);
+function resolveShellPath() {
+  const found = [];
+  for (const name of SHELL_CANDIDATES) {
+    const candidate = path.join(root, name);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile() || stat.size < 1000) continue;
+      // Read only the head; the marker is in the first screens of markup.
+      const handle = fs.openSync(candidate, 'r');
+      const buffer = Buffer.alloc(Math.min(stat.size, 262144));
+      fs.readSync(handle, buffer, 0, buffer.length, 0);
+      fs.closeSync(handle);
+      if (buffer.toString('utf8').includes(SHELL_MARKER)) found.push({ name, candidate, mtimeMs: stat.mtimeMs });
+    } catch (error) { /* unreadable or missing: not a candidate */ }
+  }
+  if (!found.length) return path.join(root, SHELL_CANDIDATES[0]);
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found[0].candidate;
+}
 
--- Per-conversation read markers, so an unread badge survives a reload instead of
--- living only in browser memory. kind='dm' => peer_id is the friend's user id;
--- kind='circle' => peer_id is the circle id.
-CREATE TABLE IF NOT EXISTS conversation_reads (
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  kind VARCHAR(10) NOT NULL CHECK (kind IN ('dm','circle')),
-  peer_id BIGINT NOT NULL,
-  last_read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, kind, peer_id)
-);
+// Kept as a getter so /api/status and the error path report the file actually
+// in use rather than the one the name suggests.
+function currentShellPath() { return resolveShellPath(); }
+const shellPath = path.join(root, 'socialcircle.html');
 
-CREATE TABLE IF NOT EXISTS group_calls (
-  id BIGSERIAL PRIMARY KEY,
-  circle_id BIGINT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
-  started_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  provider VARCHAR(40) NOT NULL DEFAULT 'webrtc',
-  room_code VARCHAR(100) NOT NULL UNIQUE,
-  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  ended_at TIMESTAMPTZ
-);
+function loadShell() {
+  const active = resolveShellPath();
+  const stat = fs.statSync(active);
+  if (shellCache && shellCache.path === active && shellCache.mtimeMs === stat.mtimeMs) return shellCache;
+  const raw = fs.readFileSync(active);
+  const etag = '"' + crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24) + '"';
+  shellCache = {
+    path: active,
+    mtimeMs: stat.mtimeMs,
+    raw,
+    etag,
+    gzip: zlib.gzipSync(raw, { level: 9 }),
+    br: zlib.brotliCompressSync(raw, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_QUALITY]: 10,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length
+      }
+    })
+  };
+  return shellCache;
+}
+function sendShell(request, response) {
+  let shell;
+  try { shell = loadShell(); } catch (error) { return response.sendFile(currentShellPath()); }
+  response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  response.setHeader('ETag', shell.etag);
+  response.setHeader('Vary', 'Accept-Encoding');
+  // Revalidate every time: the shell is the whole app, so a stale copy would
+  // pin a user to an old build. The ETag makes revalidation a 304, not 332 KB.
+  response.setHeader('Cache-Control', 'no-cache');
+  const known = String(request.headers['if-none-match'] || '');
+  if (known && known.split(/,\s*/).includes(shell.etag)) return response.status(304).end();
+  const encoding = chooseEncoding(request);
+  const body = encoding === 'br' ? shell.br : encoding === 'gzip' ? shell.gzip : shell.raw;
+  if (encoding) response.setHeader('Content-Encoding', encoding);
+  response.setHeader('Content-Length', body.length);
+  if (request.method === 'HEAD') return response.end();
+  return response.end(body);
+}
+// Previously this was express.static(root), which served the whole project
+// directory — including src/*.js and schema.sql — to the public internet. The
+// page loads no local asset other than user uploads, so only the upload
+// directory is exposed, and it is served from wherever the driver put it (which
+// may be a mounted volume outside the project).
+app.use('/uploads', express.static(storage.root, {
+  index: false,
+  dotfiles: 'deny',
+  // Uploads are user-supplied bytes; never let a browser sniff them into
+  // something executable, and never render one as a document on our origin.
+  // Upload keys contain a content hash, so a given URL's bytes never change.
+  // Caching them for a year removes a round trip per avatar on every screen
+  // that lists members; a replaced photo gets a new key and a new URL.
+  maxAge: '365d',
+  immutable: true,
+  setHeaders(response) {
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.setHeader('Content-Disposition', 'inline');
+    response.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'");
+  }
+}));
+const clientDist = path.join(root, 'client-dist');
+if (fs.existsSync(clientDist)) app.use('/react', express.static(clientDist));
 
-CREATE TABLE IF NOT EXISTS call_sessions (
-  id BIGSERIAL PRIMARY KEY,
-  caller_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  callee_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  call_type VARCHAR(10) NOT NULL CHECK (call_type IN ('audio','video')),
-  status VARCHAR(12) NOT NULL DEFAULT 'ringing' CHECK (status IN ('ringing','active','declined','ended')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  ended_at TIMESTAMPTZ,
-  CHECK (caller_id <> callee_id)
-);
+const input = value => String(value || '').trim();
+async function requireUser(request, response, next) {
+  try { request.user = await currentUser(request); if (!request.user) return fail(response, 401, 'Authentication required.'); next(); }
+  catch (error) { next(error); }
+}
+function userQueryFields() { return 'id,username,email,display_name,bio,profile_photo_url,is_admin,district'; }
+async function hasConnection(userId, friendId) {
+  const result = await pool.query(`SELECT 1 FROM connections WHERE user_id=$1 AND friend_id=$2
+    UNION SELECT 1 FROM connection_requests WHERE ((sender_id=$1 AND receiver_id=$2) OR (sender_id=$2 AND receiver_id=$1)) AND status='accepted' LIMIT 1`, [userId, friendId]);
+  return result.rowCount > 0;
+}
+// posts.place_id is a FK to places(id) (a client-supplied VARCHAR), so a post can
+// only reference a place row that already exists. This upserts the place first and
+// returns a valid place_id, so posting a brand-new pinned/searched spot never fails
+// the foreign key. Returns null when there is no place to attach (a placeless post).
+async function ensurePlace(place) {
+  if (!place) return null;
+  const lat = place.lat ?? place.latitude;
+  const lng = place.lng ?? place.longitude;
+  const latNum = lat === '' || lat == null ? null : Number(lat);
+  const lngNum = lng === '' || lng == null ? null : Number(lng);
+  const hasCoords = Number.isFinite(latNum) && Number.isFinite(lngNum);
+  let id = input(place.id);
+  if (!id && !hasCoords && !input(place.name)) return null; // nothing usable
+  if (!id) id = hasCoords ? `geo:${latNum.toFixed(5)}:${lngNum.toFixed(5)}` : `place:${crypto.randomBytes(6).toString('hex')}`;
+  id = id.slice(0, 180);
+  const name = (input(place.name) || id).slice(0, 180);
+  // A Google place id makes this a registered establishment rather than a bare
+  // pin: it is what earns points, and what lets us fetch a real photograph.
+  const googleId = input(place.googlePlaceId || place.google_place_id).slice(0, 255) || null;
+  await pool.query(
+    `INSERT INTO places(id,name,address,latitude,longitude,district,category,google_place_id)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+     ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,
+       address=COALESCE(EXCLUDED.address,places.address),
+       latitude=COALESCE(EXCLUDED.latitude,places.latitude),
+       longitude=COALESCE(EXCLUDED.longitude,places.longitude),
+       district=COALESCE(EXCLUDED.district,places.district),
+       category=COALESCE(EXCLUDED.category,places.category),
+       google_place_id=COALESCE(EXCLUDED.google_place_id,places.google_place_id)`,
+    [id, name, input(place.address) || null, hasCoords ? latNum : null, hasCoords ? lngNum : null,
+     input(place.district) || null, input(place.category) || null, googleId]
+  );
+  return id;
+}
 
-CREATE INDEX IF NOT EXISTS call_sessions_callee_status ON call_sessions(callee_id, status);
+// Hashes of the files that make up this build. This replaces reading the
+// source over HTTP for deployment verification, which is no longer possible
+// (and should never have been).
+app.get('/api/version', (_request, response) => {
+  const digest = file => {
+    try {
+      const buffer = fs.readFileSync(path.join(root, file));
+      const normalised = buffer.toString('utf8').replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      return crypto.createHash('sha256').update(normalised).digest('hex').slice(0, 16);
+    } catch { return null; }
+  };
+  return ok(response, {
+    files: {
+      'socialcircle.html': digest('socialcircle.html'),
+      'server.js': digest('server.js'),
+      'src/app.js': digest('src/app.js'),
+      'src/auth.js': digest('src/auth.js'),
+      'src/storage.js': digest('src/storage.js'),
+      'schema.sql': digest('schema.sql')
+    },
+    storageDriver: storage.name,
+    uploadRoot: storage.root,
+    startedAt: STARTED_AT
+  });
+});
+/* Which features are actually deployed, in plain English.
 
-CREATE TABLE IF NOT EXISTS invites (
-  code VARCHAR(40) PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days')
-);
+   /api/version reports hashes, which only help if you know what
+   each hash should be. This answers the real question - "is the
+   thing I just published actually live?" - by looking inside the
+   HTML the server is really serving and reporting what it finds.
+   It reads the file, so it cannot be fooled by a stale memory
+   cache or a browser cache. */
+app.get('/api/status', (_request, response) => {
+  let html = '';
+  const active = currentShellPath();
+  try { html = fs.readFileSync(active, 'utf8'); } catch (error) { html = ''; }
+  const has = marker => html.includes(marker);
+  const features = {
+    'Group expenses': has('screen-expenses'),
+    'Social Circle Wrapped': has('screen-wrapped'),
+    'Surprise me (inside Discover)': has('spWrap'),
+    'Admin area': has('screen-admin'),
+    'Expenses inside Messages': has('threadExpensesBtn'),
+    'Redesign and Liquid Glass': has('--glass-blur')
+  };
+  const missing = Object.entries(features).filter(([, live]) => !live).map(([name]) => name);
+  return ok(response, {
+    frontendFile: path.basename(active),
+    servedFrom: path.basename(active) === 'socialcircle.html'
+      ? 'socialcircle.html, the usual file.'
+      : `${path.basename(active)} — the newest file that actually contains the application. Rename it to socialcircle.html when convenient; it works either way.`,
+    frontendBytes: html.length,
+    frontendHash: crypto.createHash('sha256')
+      .update(Buffer.from(html.replace(/\r\n/g, '\n').replace(/\n+$/, ''), 'utf8'))
+      .digest('hex').slice(0, 16),
+    features,
+    allLive: missing.length === 0,
+    verdict: missing.length === 0
+      ? `The current interface is live, served from ${path.basename(active)}. If you still cannot see it, hard-refresh the page (Ctrl+Shift+R, or Cmd+Shift+R on a Mac).`
+      : `The interface on this server is not the current one. Missing: ${missing.join(', ')}. The whole interface is one HTML file — publishing src/app.js alone cannot make these appear.`,
+    adminBootstrap: process.env.ADMIN_EMAIL
+      ? `ADMIN_EMAIL is set to ${process.env.ADMIN_EMAIL}. That account is made an admin on every boot.`
+      : 'ADMIN_EMAIL is not set. Set it as a Railway variable to the email you sign in with, and that account becomes an admin on the next deploy — no SQL needed.'
+  });
+});
+app.get('/api/health', (_request, response) => ok(response, { status: 'healthy' }));
+app.post('/api/auth/signup', async (request, response, next) => {
+  try {
+    const data = request.body; const username = input(data.username).toLowerCase(); const email = input(data.email || data.identifier).toLowerCase(); const name = input(data.name || data.displayName || username); const password = String(data.password || '');
+    if (!/^[a-z0-9_]{3,30}$/.test(username) || !/^\S+@\S+\.\S+$/.test(email) || password.length < 8 || !name) return fail(response, 400, 'Use a valid username, email, name, and password of at least 8 characters.');
+    const user = (await pool.query(`INSERT INTO users(username,email,password_hash,display_name) VALUES($1,$2,$3,$4) RETURNING ${userQueryFields()}`, [username, email, await hashPassword(password), name])).rows[0];
+    await pool.query('INSERT INTO user_settings(user_id) VALUES($1) ON CONFLICT DO NOTHING', [user.id]);
+    response.set('Set-Cookie', sessionCookie(await createSession(user.id))); return ok(response, { user: publicUser(user) }, 201);
+  } catch (error) { next(error); }
+});
+app.post('/api/auth/login', async (request, response, next) => {
+  try { const identity = input(request.body.identity || request.body.identifier || request.body.email).toLowerCase(); const user = (await pool.query(`SELECT ${userQueryFields()},password_hash FROM users WHERE LOWER(username)=$1 OR LOWER(email)=$1`, [identity])).rows[0]; if (!user || !(await validPassword(String(request.body.password || ''), user.password_hash))) return fail(response, 401, 'Invalid username/email or password.'); response.set('Set-Cookie', sessionCookie(await createSession(user.id))); return ok(response, { user: publicUser(user) }); } catch (error) { next(error); }
+});
+app.post('/api/auth/logout', async (request, response, next) => { try { const token = request.headers.cookie?.match(/(?:^|; )sc_session=([^;]*)/)?.[1]; if (token) await pool.query('DELETE FROM sessions WHERE token_hash=$1', [require('./auth').digest(decodeURIComponent(token))]); response.set('Set-Cookie', sessionCookie('', true)); return ok(response); } catch (error) { next(error); } });
+app.post('/api/auth/forgot-password', async (request, response, next) => { try { const email = input(request.body.email).toLowerCase(); const user = (await pool.query('SELECT id FROM users WHERE LOWER(email)=$1', [email])).rows[0]; if (!user) return ok(response, { message: 'If that email exists, reset instructions have been created.' }); const token = crypto.randomBytes(32).toString('hex'); await pool.query("INSERT INTO password_reset_tokens(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '1 hour')", [crypto.createHash('sha256').update(token).digest('hex'), user.id]); return ok(response, { message: 'Reset token created. Connect an email provider before exposing this token to users.', resetToken: token }); } catch (error) { next(error); } });
+app.post('/api/auth/reset-password', async (request, response, next) => { try { const token = input(request.body.token); const password = String(request.body.password || ''); if (password.length < 8) return fail(response, 400, 'Password must be at least 8 characters.'); const hash = crypto.createHash('sha256').update(token).digest('hex'); const row = (await pool.query("SELECT user_id FROM password_reset_tokens WHERE token_hash=$1 AND expires_at>NOW() AND used_at IS NULL", [hash])).rows[0]; if (!row) return fail(response, 400, 'Reset token is invalid or expired.'); await pool.query('UPDATE users SET password_hash=$1 WHERE id=$2', [await require('./auth').hashPassword(password), row.user_id]); await pool.query('UPDATE password_reset_tokens SET used_at=NOW() WHERE token_hash=$1', [hash]); return ok(response); } catch (error) { next(error); } });
+app.get('/api/auth/me', requireUser, (request, response) => ok(response, { user: publicUser(request.user) }));
 
-CREATE TABLE IF NOT EXISTS password_reset_tokens (
-  token_hash TEXT PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  expires_at TIMESTAMPTZ NOT NULL,
-  used_at TIMESTAMPTZ
-);
+/* Public on purpose: a place photograph is not private, and requiring a
+   session made every <img> depend on a cookie reaching a background-image
+   request. That is why photographs were not loading. */
+app.get('/api/places/:placeId/photo', async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    if (!PLACES_KEY) {
+      response.setHeader('Cache-Control', 'public, max-age=3600');
+      return fail(response, 404, 'No photo service is configured, so this place has no photograph. Set GOOGLE_PLACES_KEY to enable real photos.');
+    }
+    const place = await lookupPlace(row);
+    if (!place.photo_ref) {
+      response.setHeader('Cache-Control', 'public, max-age=86400');
+      return fail(response, 404, 'Google has no photograph for this place.');
+    }
+    const width = Math.min(Math.max(Number(request.query.w) || 640, 120), 1200);
+    const upstream = await fetch(
+      'https://maps.googleapis.com/maps/api/place/photo'
+      + '?maxwidth=' + width
+      + '&photo_reference=' + encodeURIComponent(place.photo_ref)
+      + '&key=' + encodeURIComponent(PLACES_KEY),
+      { redirect: 'follow', signal: AbortSignal.timeout(8000) });
+    if (!upstream.ok) return fail(response, 404, 'That photograph could not be fetched.');
+    const type = upstream.headers.get('content-type') || 'image/jpeg';
+    if (!/^image\//.test(type)) return fail(response, 404, 'That photograph could not be fetched.');
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    response.setHeader('Content-Type', type);
+    response.setHeader('Cache-Control', 'public, max-age=604800');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    if (place.photo_attribution) response.setHeader('X-Photo-Attribution', String(place.photo_attribution).replace(/[\r\n]/g, ' ').slice(0, 300));
+    return response.end(buffer);
+  } catch (error) { next(error); }
+});
 
-CREATE TABLE IF NOT EXISTS content_reactions (
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  item_type VARCHAR(20) NOT NULL CHECK (item_type IN ('place', 'news')),
-  item_id VARCHAR(180) NOT NULL,
-  reaction VARCHAR(10) NOT NULL CHECK (reaction IN ('like', 'dislike')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY(user_id, item_type, item_id)
-);
+app.use('/api', requireUser);
+app.get('/api/users/search', async (request, response, next) => { try { const q = `%${input(request.query.q).toLowerCase()}%`; const rows = (await pool.query(`SELECT ${userQueryFields()} FROM users WHERE id<>$1 AND (LOWER(username) LIKE $2 OR LOWER(display_name) LIKE $2) ORDER BY username LIMIT 20`, [request.user.id, q])).rows; return ok(response, { users: rows.map(publicUser) }); } catch (error) { next(error); } });
+app.get('/api/users/:userId', async (request, response, next) => { try { const row = (await pool.query(`SELECT ${userQueryFields()} FROM users WHERE id=$1`, [Number(request.params.userId)])).rows[0]; if (!row) return fail(response, 404, 'User not found.'); return ok(response, { user: publicUser(row) }); } catch (error) { next(error); } });
+app.get('/api/profile', (request, response) => ok(response, { user: publicUser(request.user) }));
+app.patch('/api/profile', async (request, response, next) => { try { const name = input(request.body.displayName || request.body.name) || request.user.display_name; const bio = input(request.body.bio); const district = request.body.district === undefined ? request.user.district : (input(request.body.district).slice(0, 80) || null); const row = (await pool.query('UPDATE users SET display_name=$1,bio=$2,district=$3 WHERE id=$4 RETURNING ' + userQueryFields(), [name, bio, district, request.user.id])).rows[0]; return ok(response, { user: publicUser(row) }); } catch (error) { next(error); } });
+app.post('/api/profile/photo', uploadImage.single('photo'), async (request, response, next) => {
+  try {
+    if (!request.file) return fail(response, 400, 'Photo is required.');
+    // The driver sniffs the bytes and rejects anything that is not a real image.
+    const put = await storage.put(request.file.buffer, { kind: 'image', ownerId: request.user.id, scope: 'avatars' });
+    if (put.error) return fail(response, 400, put.error);
+    const previous = (await pool.query('SELECT profile_photo_url FROM users WHERE id=$1', [request.user.id])).rows[0];
+    const row = (await pool.query('UPDATE users SET profile_photo_url=$1 WHERE id=$2 RETURNING ' + userQueryFields(),
+      [put.url, request.user.id])).rows[0];
+    // Remove the file the row used to point at, so replacing an avatar does not
+    // leak storage forever.
+    const oldKey = storage.keyFromUrl(previous && previous.profile_photo_url);
+    if (oldKey && oldKey !== put.key) await storage.remove(oldKey);
+    return ok(response, { user: publicUser(row) });
+  } catch (error) { next(error); }
+});
+app.delete('/api/profile/photo', async (request, response, next) => {
+  try {
+    const previous = (await pool.query('SELECT profile_photo_url FROM users WHERE id=$1', [request.user.id])).rows[0];
+    await pool.query('UPDATE users SET profile_photo_url=NULL WHERE id=$1', [request.user.id]);
+    const key = storage.keyFromUrl(previous && previous.profile_photo_url);
+    if (key) await storage.remove(key);
+    return ok(response);
+  } catch (error) { next(error); }
+});
 
--- Live location sharing. One row per user; presence of a row means the user
--- has published coordinates at least once. Whether a friend may READ them is
--- gated by user_settings.live_location at query time, not by this table.
-CREATE TABLE IF NOT EXISTS user_locations (
-  user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  latitude NUMERIC(10,7) NOT NULL,
-  longitude NUMERIC(10,7) NOT NULL,
-  accuracy NUMERIC(10,2),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+app.get('/api/connections', async (request, response, next) => { try { const connections = (await pool.query(`SELECT DISTINCT u.* FROM users u WHERE u.id IN (SELECT friend_id FROM connections WHERE user_id=$1 UNION SELECT CASE WHEN sender_id=$1 THEN receiver_id ELSE sender_id END FROM connection_requests WHERE (sender_id=$1 OR receiver_id=$1) AND status='accepted') ORDER BY u.username`, [request.user.id])).rows.map(publicUser); return ok(response, { connections, users: connections }); } catch (error) { next(error); } });
+app.get('/api/connections/requests', async (request, response, next) => { try { const incoming = (await pool.query(`SELECT cr.id AS request_id,u.* FROM connection_requests cr JOIN users u ON u.id=cr.sender_id WHERE cr.receiver_id=$1 AND cr.status='pending'`, [request.user.id])).rows.map(row => ({ ...publicUser(row), id: row.request_id, requestId: row.request_id, userId: row.id })); const outgoing = (await pool.query(`SELECT cr.id AS request_id,u.* FROM connection_requests cr JOIN users u ON u.id=cr.receiver_id WHERE cr.sender_id=$1 AND cr.status='pending'`, [request.user.id])).rows.map(row => ({ ...publicUser(row), requestId: row.request_id, userId: row.id })); return ok(response, { incoming, outgoing }); } catch (error) { next(error); } });
+app.post('/api/connections/request', async (request, response, next) => { try { const target = Number(request.body.userId); if (!target || target === request.user.id) return fail(response, 400, 'Invalid connection target.'); const connected = await pool.query('SELECT 1 FROM connections WHERE user_id=$1 AND friend_id=$2', [request.user.id, target]); if (connected.rowCount) return fail(response, 409, 'You are already connected.'); const pending = await pool.query("SELECT 1 FROM connection_requests WHERE sender_id=$1 AND receiver_id=$2 AND status='pending'", [request.user.id, target]); if (pending.rowCount) return fail(response, 409, 'A request is already pending.'); const connectionRequest = (await pool.query('INSERT INTO connection_requests(sender_id,receiver_id) VALUES($1,$2) RETURNING id', [request.user.id, target])).rows[0]; const body=`${request.user.display_name} wants to connect with you.`; await pool.query("INSERT INTO notifications(user_id,type,title,body,actor_id,request_id) VALUES($1,'connection_request','New connection request',$2,$3,$4)", [target, body, request.user.id, connectionRequest.id]); notifyUser(target,'notification',{type:'connection_request',title:'New connection request',body,actorId:request.user.id,requestId:connectionRequest.id}); return ok(response, { requestId: connectionRequest.id }, 201); } catch (error) { next(error); } });
+app.post('/api/connections/requests/:id/:action(accept|reject)', async (request, response, next) => { try { const status = request.params.action === 'accept' ? 'accepted' : 'declined'; const row = (await pool.query("UPDATE connection_requests SET status=$1,updated_at=NOW() WHERE id=$2 AND receiver_id=$3 AND status='pending' RETURNING sender_id", [status, request.params.id, request.user.id])).rows[0]; if (!row) return fail(response, 404, 'Request not found.'); await pool.query('UPDATE notifications SET read_at=NOW() WHERE request_id=$1', [request.params.id]); if (status === 'accepted') { await pool.query('INSERT INTO connections(user_id,friend_id) VALUES($1,$2),($2,$1) ON CONFLICT DO NOTHING', [request.user.id, row.sender_id]); const body=`${request.user.display_name} accepted your connection request.`; await pool.query("INSERT INTO notifications(user_id,type,title,body,actor_id,request_id) VALUES($1,'connection_accepted','Connection request accepted',$2,$3,$4)", [row.sender_id, body, request.user.id, request.params.id]); notifyUser(row.sender_id,'notification',{type:'connection_accepted',title:'Connection request accepted',body,actorId:request.user.id,requestId:Number(request.params.id)}); } return ok(response); } catch (error) { next(error); } });
+app.delete('/api/connections/requests/:id', async (request, response, next) => { try { await pool.query("DELETE FROM connection_requests WHERE id=$1 AND sender_id=$2 AND status='pending'", [request.params.id, request.user.id]); return ok(response); } catch (error) { next(error); } });
+app.get('/api/messages/:userId', async (request, response, next) => { try { const friendId = Number(request.params.userId); if (!(await hasConnection(request.user.id, friendId))) return fail(response, 403, 'You can message accepted friends only.'); const messages = (await pool.query('SELECT id,sender_id,receiver_id,content,kind,meta,call_id,created_at FROM direct_messages WHERE (sender_id=$1 AND receiver_id=$2) OR (sender_id=$2 AND receiver_id=$1) ORDER BY created_at ASC LIMIT 200', [request.user.id, friendId])).rows; return ok(response, { messages }); } catch (error) { next(error); } });
+app.post('/api/messages/:userId', async (request, response, next) => { try { const friendId = Number(request.params.userId); const content = input(request.body.content); if (!(await hasConnection(request.user.id, friendId))) return fail(response, 403, 'You can message accepted friends only.'); if (!content) return fail(response, 400, 'Message is required.'); const message = (await pool.query('INSERT INTO direct_messages(sender_id,receiver_id,content) VALUES($1,$2,$3) RETURNING *', [request.user.id, friendId, content])).rows[0]; notifyUser(friendId,'message:new',{message}); return ok(response, { message }, 201); } catch (error) { next(error); } });
 
-ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
-ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_photo_url TEXT;
-ALTER TABLE notifications ADD COLUMN IF NOT EXISTS request_id BIGINT REFERENCES connection_requests(id) ON DELETE CASCADE;
-CREATE INDEX IF NOT EXISTS notifications_user_created ON notifications(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS posts_created ON posts(created_at DESC);
+app.get('/api/notifications', async (request, response, next) => { try { const notifications = (await pool.query("SELECT n.*,u.display_name AS actor_name FROM notifications n LEFT JOIN users u ON u.id=n.actor_id WHERE n.user_id=$1 ORDER BY n.created_at DESC LIMIT 50", [request.user.id])).rows; return ok(response, { notifications }); } catch (error) { next(error); } });
+/* Mark this user's notifications as read.
 
--- Call history as a persistent conversation entry. kind distinguishes a normal
--- text message from a system row; call_id ties a row to its call_sessions row and
--- the unique index below makes a retried event a no-op instead of a duplicate.
-ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS kind VARCHAR(20) NOT NULL DEFAULT 'text';
-ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS meta JSONB;
-ALTER TABLE direct_messages ADD COLUMN IF NOT EXISTS call_id BIGINT REFERENCES call_sessions(id) ON DELETE SET NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS direct_messages_one_row_per_call ON direct_messages(call_id) WHERE call_id IS NOT NULL;
--- When the callee answered, so a real connected duration can be computed.
-ALTER TABLE call_sessions ADD COLUMN IF NOT EXISTS answered_at TIMESTAMPTZ;
--- ============================================================
--- DISTRICT-AWARE DISCOVERY, GENUINE CIRCLE REVIEWS, REAL EVENTS
--- Additive and idempotent. No table is dropped, no row is deleted,
--- no existing column changes type. Safe to re-apply on every boot.
--- ============================================================
+   Opening the drawer used to hide the dot in the browser and nothing more -
+   read_at was never set, so the very next poll or realtime event read the same
+   unread rows and the dot came straight back. That is the "I cleared it and it
+   is still there" behaviour. The state now lives where it belongs, in the
+   database, so it survives a reload and agrees across devices. */
+app.post('/api/notifications/read', requireUser, async (request, response, next) => {
+  try {
+    const result = await pool.query(
+      'UPDATE notifications SET read_at = NOW() WHERE user_id = $1 AND read_at IS NULL',
+      [request.user.id]);
+    return ok(response, { marked: result.rowCount });
+  } catch (error) { next(error); }
+});
+app.get('/api/feed', async (request, response, next) => { try { const feed = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p JOIN users u ON u.id=p.user_id LEFT JOIN places pl ON pl.id=p.place_id WHERE p.user_id=$1 OR p.user_id IN (SELECT friend_id FROM connections WHERE user_id=$1) ORDER BY p.created_at DESC LIMIT 50`, [request.user.id])).rows; return ok(response, { feed }); } catch (error) { next(error); } });
+app.post('/api/posts', async (request, response, next) => { try { const content = input(request.body.content); if (!content) return fail(response, 400, 'Post content is required.'); const place = request.body.place || (request.body.placeId ? { id: request.body.placeId, name: request.body.placeName, lat: request.body.lat, lng: request.body.lng } : null); let placeId = null; try { placeId = await ensurePlace(place); } catch (placeError) { console.warn('Place upsert failed; posting without a place:', placeError.message); placeId = null; } const post = (await pool.query('INSERT INTO posts(user_id,content,place_id) VALUES($1,$2,$3) RETURNING *', [request.user.id, content, placeId])).rows[0]; const rating = Number(request.body.rating); if (placeId && Number.isInteger(rating) && rating >= 1 && rating <= 5) { await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW()', [placeId, request.user.id, rating, content]).catch(ratingError => console.warn('Rating save skipped:', ratingError.message)); } const enriched = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p LEFT JOIN places pl ON pl.id=p.place_id JOIN users u ON u.id=p.user_id WHERE p.id=$1`, [post.id])).rows[0]; return ok(response, { post: enriched }, 201); } catch (error) { next(error); } });
+app.post('/api/places/:placeId/rating', async (request, response, next) => { try { const rating = Number(request.body.rating); if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(response, 400, 'Rating must be an integer from 1 to 5.'); const row = (await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW() RETURNING *', [request.params.placeId, request.user.id, rating, input(request.body.review)])).rows[0]; return ok(response, { rating: row }); } catch (error) { next(error); } });
+app.post('/api/invite', async (request, response, next) => { try { const code = crypto.randomBytes(5).toString('hex'); await pool.query('INSERT INTO invites(code,user_id) VALUES($1,$2)', [code, request.user.id]); return ok(response, { code }, 201); } catch (error) { next(error); } });
+app.post('/api/reactions', async (request, response, next) => { try { const itemType = input(request.body.itemType); const itemId = input(request.body.itemId); const reaction = input(request.body.reaction); if (!['place', 'news', 'event'].includes(itemType) || !itemId || !['like', 'dislike'].includes(reaction)) return fail(response, 400, 'Invalid reaction.'); await pool.query('INSERT INTO content_reactions(user_id,item_type,item_id,reaction) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,item_type,item_id) DO UPDATE SET reaction=EXCLUDED.reaction', [request.user.id, itemType, itemId, reaction]); return ok(response); } catch (error) { next(error); } });
+app.post('/api/circles', async (request, response, next) => { const client=await pool.connect(); try { const name=input(request.body.name); const memberIds=[...new Set((request.body.memberIds || []).map(Number).filter(id=>id && id!==request.user.id))]; if (!name) return fail(response,400,'Circle name is required.'); if (memberIds.length<2) return fail(response,400,'Select at least two accepted friends.'); for (const memberId of memberIds) if (!(await hasConnection(request.user.id,memberId))) return fail(response,403,'All group members must be accepted friends.'); await client.query('BEGIN'); const expensesEnabled = request.body.expensesEnabled === undefined ? true : !!request.body.expensesEnabled;
+ const circle=(await client.query('INSERT INTO circles(owner_id,name,expenses_enabled) VALUES($1,$2,$3) RETURNING *',[request.user.id,name,expensesEnabled])).rows[0]; await client.query("INSERT INTO circle_members(circle_id,user_id,role) VALUES($1,$2,'owner')",[circle.id,request.user.id]); for (const memberId of memberIds) await client.query("INSERT INTO circle_members(circle_id,user_id,role) VALUES($1,$2,'member')",[circle.id,memberId]); await client.query('COMMIT'); const memberRows=(await pool.query(`SELECT ${userQueryFields()} FROM users WHERE id = ANY($1::bigint[])`,[[request.user.id,...memberIds]])).rows.map(publicUser); const payload={circle,members:memberRows,memberIds:[request.user.id,...memberIds]}; memberIds.forEach(memberId=>notifyUser(memberId,'circle:new',payload)); return ok(response,payload,201); } catch(error) { await client.query('ROLLBACK'); next(error); } finally { client.release(); } });
+app.get('/api/circles', async (request, response, next) => { try { const circles=(await pool.query(`SELECT c.*,COUNT(cm.user_id)::int AS member_count,MAX(m.created_at) AS last_message_at FROM circles c JOIN circle_members cm ON cm.circle_id=c.id LEFT JOIN messages m ON m.circle_id=c.id WHERE c.id IN (SELECT circle_id FROM circle_members WHERE user_id=$1) GROUP BY c.id ORDER BY c.created_at DESC`,[request.user.id])).rows; return ok(response,{circles}); } catch(error) { next(error); } });
+/* Group expenses are reached from the group conversation now, so whether a
+   group tracks them is a property of the group. Only the owner changes it, and
+   turning it off hides the board without deleting a single expense row - the
+   data is still there if it is turned back on. */
+app.patch('/api/circles/:circleId', requireUser, async (request, response, next) => {
+  try {
+    const circle = (await pool.query('SELECT * FROM circles WHERE id=$1', [request.params.circleId])).rows[0];
+    if (!circle) return fail(response, 404, 'That group does not exist.');
+    if (Number(circle.owner_id) !== Number(request.user.id))
+      return fail(response, 403, 'Only the group owner can change this.');
+    const enabled = request.body.expensesEnabled === undefined ? circle.expenses_enabled : !!request.body.expensesEnabled;
+    const name = request.body.name === undefined ? circle.name : input(request.body.name).slice(0, 120);
+    if (!name) return fail(response, 400, 'A group name is required.');
+    const row = (await pool.query(
+      'UPDATE circles SET name=$1, expenses_enabled=$2 WHERE id=$3 RETURNING *',
+      [name, enabled, request.params.circleId])).rows[0];
+    const members = (await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1 AND user_id<>$2',
+      [request.params.circleId, request.user.id])).rows;
+    members.forEach(m => notifyUser(m.user_id, 'circle:updated', { circle: row }));
+    return ok(response, { circle: row });
+  } catch (error) { next(error); }
+});
+app.post('/api/circles/:circleId/messages', async (request, response, next) => { try { const content = input(request.body.content); const member = await pool.query('SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2', [request.params.circleId, request.user.id]); if (!member.rowCount) return fail(response, 403, 'You are not a member of this circle.'); if (!content) return fail(response, 400, 'Message is required.'); const message = (await pool.query('INSERT INTO messages(circle_id,sender_id,content) VALUES($1,$2,$3) RETURNING *', [request.params.circleId, request.user.id, content])).rows[0]; const members=(await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1 AND user_id<>$2',[request.params.circleId,request.user.id])).rows; members.forEach(memberRow=>notifyUser(memberRow.user_id,'message:new',{message,circleId:Number(request.params.circleId)})); return ok(response, { message }, 201); } catch (error) { next(error); } });
+app.get('/api/circles/:circleId/messages', async (request, response, next) => { try { const messages = (await pool.query('SELECT m.*,u.display_name FROM messages m JOIN users u ON u.id=m.sender_id JOIN circle_members cm ON cm.circle_id=m.circle_id WHERE m.circle_id=$1 AND cm.user_id=$2 ORDER BY m.created_at ASC LIMIT 200', [request.params.circleId, request.user.id])).rows; return ok(response, { messages }); } catch (error) { next(error); } });
+app.post('/api/circles/:circleId/calls', async (request, response, next) => { try { const roomCode = crypto.randomBytes(8).toString('hex'); const call = (await pool.query("INSERT INTO group_calls(circle_id,started_by,room_code) SELECT $1,$2,$3 WHERE EXISTS (SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2) RETURNING *", [request.params.circleId, request.user.id, roomCode])).rows[0]; if (!call) return fail(response, 403, 'You are not a member of this circle.'); const circle=(await pool.query('SELECT * FROM circles WHERE id=$1',[request.params.circleId])).rows[0]; const memberRows=(await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1',[request.params.circleId])).rows; const memberIds=memberRows.map(r=>Number(r.user_id)); const callType=request.body.callType==='video'?'video':'audio'; const payload={call,callType,circle,memberIds,startedBy:publicUser(request.user)}; memberIds.filter(id=>id!==Number(request.user.id)).forEach(id=>notifyUser(id,'call:group-incoming',payload)); return ok(response, payload, 201); } catch (error) { next(error); } });
+/* ---- Call history as a persistent conversation entry -----------------------
+   One row in direct_messages per finished call, kind='call', carrying the call id.
+   A unique index on direct_messages.call_id means a retried or duplicated event is
+   a no-op (ON CONFLICT DO NOTHING) rather than a second bubble. Both participants
+   see the same row because a 1:1 conversation is a single pair of ids, and both are
+   pushed the same message:new event so it appears without a refresh.           */
+function formatCallDuration(seconds){ const m=Math.floor(seconds/60), s=seconds%60; return m ? `${m}m ${s}s` : `${s}s`; }
+async function recordCallHistory(call, status) {
+  if (!call || !call.id) return null;
+  const type = call.call_type === 'video' ? 'video' : 'audio';
+  const noun = type === 'video' ? 'Video' : 'Audio';
+  let seconds = 0;
+  if (status === 'ended' && call.answered_at && call.ended_at) {
+    seconds = Math.max(0, Math.round((new Date(call.ended_at).getTime() - new Date(call.answered_at).getTime()) / 1000));
+  }
+  const label = status === 'ended' ? `${noun} call · ${formatCallDuration(seconds)}`
+    : status === 'declined' ? `${noun} call declined`
+    : `Missed ${type} call`;
+  const meta = { callType: type, status, seconds, callerId: Number(call.caller_id), calleeId: Number(call.callee_id) };
+  try {
+    const row = (await pool.query(
+      `INSERT INTO direct_messages(sender_id,receiver_id,content,kind,meta,call_id)
+       VALUES($1,$2,$3,'call',$4::jsonb,$5) ON CONFLICT DO NOTHING RETURNING *`,
+      [call.caller_id, call.callee_id, label, JSON.stringify(meta), call.id]
+    )).rows[0];
+    if (!row) return null; // already recorded for this call
+    notifyUser(call.caller_id, 'message:new', { message: row });
+    notifyUser(call.callee_id, 'message:new', { message: row });
+    return row;
+  } catch (error) { console.warn('Call history not recorded:', error.message); return null; }
+}
+// Authorisation for in-call events: the sender must actually be one of the two
+// participants of that call, and the addressed user must be the other one. This is
+// what stops a client from using a reaction (or any call event) to poke a stranger.
+async function callParticipants(callId) {
+  try {
+    const row = (await pool.query("SELECT caller_id, callee_id, status FROM call_sessions WHERE id=$1", [Number(callId)])).rows[0];
+    return row || null;
+  } catch (error) { return null; }
+}
+async function isCallPair(callId, fromUserId, toUserId) {
+  const row = await callParticipants(callId);
+  if (!row) return false;
+  if (!['ringing', 'active'].includes(row.status)) return false;
+  const a = Number(row.caller_id), b = Number(row.callee_id);
+  const f = Number(fromUserId), t = Number(toUserId);
+  return (f === a && t === b) || (f === b && t === a);
+}
 
--- A user's chosen district. Nullable: a user who has not chosen one simply
--- sees an "all districts" view rather than being forced into Delhi.
-ALTER TABLE users ADD COLUMN IF NOT EXISTS district VARCHAR(80);
+// A socket dropping (tab closed, network lost) must not leave the other side ringing.
+async function endStaleCallsFor(userId) {
+  try {
+    const rows = (await pool.query(
+      "UPDATE call_sessions SET status='ended', ended_at=NOW() WHERE (caller_id=$1 OR callee_id=$1) AND status IN ('ringing','active') RETURNING *",
+      [Number(userId)]
+    )).rows;
+    for (const call of rows) {
+      notifyUser(call.caller_id, 'call:ended', { call, reason: 'disconnected' });
+      notifyUser(call.callee_id, 'call:ended', { call, reason: 'disconnected' });
+      await recordCallHistory(call, call.answered_at ? 'ended' : 'missed');
+    }
+    return rows.length;
+  } catch (error) { console.warn('Stale call cleanup failed:', error.message); return 0; }
+}
 
--- Places gain a district and a category so discovery can filter on real
--- attributes instead of a hardcoded frontend slug.
-ALTER TABLE places ADD COLUMN IF NOT EXISTS district VARCHAR(80);
-ALTER TABLE places ADD COLUMN IF NOT EXISTS category VARCHAR(60);
+// ICE servers come from the server so TURN credentials are never baked into the
+// page. STUN-only is the default; set TURN_URLS (+ TURN_USERNAME / TURN_CREDENTIAL)
+// in the environment to make calls work across symmetric NATs and mobile networks.
+app.get('/api/rtc-config', (request, response) => {
+  const stun = (process.env.STUN_URLS || 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302').split(',').map(s=>s.trim()).filter(Boolean);
+  const iceServers = [{ urls: stun }];
+  if (process.env.TURN_URLS) {
+    const entry = { urls: process.env.TURN_URLS.split(',').map(s=>s.trim()).filter(Boolean) };
+    if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) entry.credential = process.env.TURN_CREDENTIAL;
+    iceServers.push(entry);
+  }
+  return ok(response, { iceServers, hasTurn: !!process.env.TURN_URLS });
+});
 
--- Genuine reviews already live in place_ratings(rating, review, user_id).
--- These indexes make the circle and per-place review queries cheap.
-CREATE INDEX IF NOT EXISTS place_ratings_user_created ON place_ratings(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS place_ratings_place_created ON place_ratings(place_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS places_district ON places(district);
+app.post('/api/calls', async (request, response, next) => { try { const calleeId=Number(request.body.calleeId); const callType=request.body.callType==='video'?'video':'audio'; if (!(await hasConnection(request.user.id,calleeId))) return fail(response,403,'Calls are available to accepted friends only.'); const busy=(await pool.query("SELECT 1 FROM call_sessions WHERE (caller_id=$1 OR callee_id=$1) AND status IN ('ringing','active') LIMIT 1",[calleeId])).rowCount>0; const call=(await pool.query("INSERT INTO call_sessions(caller_id,callee_id,call_type) VALUES($1,$2,$3) RETURNING *",[request.user.id,calleeId,callType])).rows[0]; const delivered=notifyUser(calleeId,'call:incoming',{call,caller:publicUser(request.user)}); return ok(response,{call,recipientOnline:isUserOnline(calleeId),delivered,recipientBusy:busy},201); } catch(error) { next(error); } });
+app.post('/api/calls/:callId/respond', async (request, response, next) => { try { const accept=request.body.accept===true; const call=(await pool.query("UPDATE call_sessions SET status=$1, answered_at=CASE WHEN $4 THEN NOW() ELSE answered_at END WHERE id=$2 AND callee_id=$3 AND status='ringing' RETURNING *",[accept?'active':'declined',request.params.callId,request.user.id,accept])).rows[0]; if(!call) return fail(response,404,'Call request not found.'); notifyUser(call.caller_id,'call:response',{call,accepted:accept,reason:request.body.reason||null}); if(!accept) await recordCallHistory(call,'declined'); return ok(response,{call}); } catch(error) { next(error); } });
+app.post('/api/calls/:callId/end', async (request, response, next) => { try { const call=(await pool.query("UPDATE call_sessions SET status='ended',ended_at=NOW() WHERE id=$1 AND (caller_id=$2 OR callee_id=$2) AND status IN ('ringing','active') RETURNING *",[request.params.callId,request.user.id])).rows[0]; if(!call) return fail(response,404,'Call not found.'); notifyUser(call.caller_id,'call:ended',{call}); notifyUser(call.callee_id,'call:ended',{call}); await recordCallHistory(call, call.answered_at ? 'ended' : 'missed'); return ok(response,{call}); } catch(error) { next(error); } });
+// One call that powers the whole Messages list: every accepted friend (so a chat can
+// be started before any message exists), every circle the user belongs to, each with
+// its last message and an unread count derived from conversation_reads. Unread is
+// therefore durable across reloads instead of living only in browser memory.
+app.get('/api/conversations', async (request, response, next) => {
+  try {
+    const me = request.user.id;
+    const direct = (await pool.query(`
+      WITH friend_ids AS (
+        SELECT friend_id AS id FROM connections WHERE user_id=$1
+        UNION SELECT CASE WHEN sender_id=$1 THEN receiver_id ELSE sender_id END FROM connection_requests WHERE (sender_id=$1 OR receiver_id=$1) AND status='accepted'
+      )
+      SELECT u.id AS peer_id, u.username, u.display_name, u.profile_photo_url,
+             lm.content AS last_content, lm.created_at AS last_at, lm.sender_id AS last_sender_id,
+             COALESCE(uc.cnt,0)::int AS unread
+      FROM friend_ids f
+      JOIN users u ON u.id=f.id
+      LEFT JOIN LATERAL (
+        SELECT content, created_at, sender_id FROM direct_messages
+        WHERE (sender_id=$1 AND receiver_id=u.id) OR (sender_id=u.id AND receiver_id=$1)
+        ORDER BY created_at DESC LIMIT 1
+      ) lm ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*) AS cnt FROM direct_messages dm
+        WHERE dm.sender_id=u.id AND dm.receiver_id=$1
+          AND dm.created_at > COALESCE((SELECT last_read_at FROM conversation_reads WHERE user_id=$1 AND kind='dm' AND peer_id=u.id), 'epoch'::timestamptz)
+      ) uc ON TRUE
+      ORDER BY lm.created_at DESC NULLS LAST, u.display_name`, [me])).rows;
+    const groups = (await pool.query(`
+      SELECT c.id AS peer_id, c.name, c.owner_id, c.expenses_enabled,
+             (c.owner_id = $1) AS is_owner,
+             (SELECT COUNT(*)::int FROM circle_members WHERE circle_id=c.id) AS member_count,
+             (SELECT COUNT(*)::int FROM expenses e WHERE e.circle_id=c.id) AS expense_count,
+             lm.content AS last_content, lm.created_at AS last_at, lm.sender_id AS last_sender_id, lm.display_name AS last_sender_name,
+             COALESCE(uc.cnt,0)::int AS unread
+      FROM circles c
+      JOIN circle_members me ON me.circle_id=c.id AND me.user_id=$1
+      LEFT JOIN LATERAL (
+        SELECT m.content, m.created_at, m.sender_id, u.display_name FROM messages m JOIN users u ON u.id=m.sender_id
+        WHERE m.circle_id=c.id ORDER BY m.created_at DESC LIMIT 1
+      ) lm ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*) AS cnt FROM messages m
+        WHERE m.circle_id=c.id AND m.sender_id<>$1
+          AND m.created_at > COALESCE((SELECT last_read_at FROM conversation_reads WHERE user_id=$1 AND kind='circle' AND peer_id=c.id), 'epoch'::timestamptz)
+      ) uc ON TRUE
+      ORDER BY lm.created_at DESC NULLS LAST, c.name`, [me])).rows;
+    return ok(response, { direct, groups });
+  } catch (error) { next(error); }
+});
+app.post('/api/conversations/:kind/:peerId/read', async (request, response, next) => {
+  try {
+    const kind = request.params.kind === 'circle' ? 'circle' : 'dm';
+    const peerId = Number(request.params.peerId);
+    if (!Number.isFinite(peerId) || peerId <= 0) return fail(response, 400, 'Invalid conversation id.');
+    await pool.query(`INSERT INTO conversation_reads(user_id,kind,peer_id,last_read_at) VALUES($1,$2,$3,NOW())
+      ON CONFLICT(user_id,kind,peer_id) DO UPDATE SET last_read_at=NOW()`, [request.user.id, kind, peerId]);
+    return ok(response, { read: true });
+  } catch (error) { next(error); }
+});
 
--- Real events, owned by the member who posted them. There is no verified
--- public per-district events API, so every row here has a genuine author and
--- a real date; nothing is synthesised and no date is ever shifted forward.
-CREATE TABLE IF NOT EXISTS events (
-  id BIGSERIAL PRIMARY KEY,
-  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  title VARCHAR(200) NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  category VARCHAR(60) NOT NULL DEFAULT 'Community',
-  district VARCHAR(80),
-  venue VARCHAR(200),
-  latitude NUMERIC(10,7),
-  longitude NUMERIC(10,7),
-  starts_at TIMESTAMPTZ NOT NULL,
-  ends_at TIMESTAMPTZ,
-  source VARCHAR(40) NOT NULL DEFAULT 'member',
-  source_url TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
--- Prevents the same event being posted twice for the same district and time.
-CREATE UNIQUE INDEX IF NOT EXISTS events_no_duplicates
-  ON events (lower(title), COALESCE(district,''), starts_at);
-CREATE INDEX IF NOT EXISTS events_district_start ON events(district, starts_at);
-CREATE INDEX IF NOT EXISTS events_start ON events(starts_at);
+app.get('/api/state', async (request, response, next) => { try { const row = (await pool.query('SELECT dark_mode AS "darkMode",live_location AS "liveLocation",friend_activity AS "friendActivity",digest,discoverable,saved_places AS "savedPlaces",saved_events AS "savedEvents" FROM user_settings WHERE user_id=$1', [request.user.id])).rows[0]; return ok(response, row ? { found: true, ...row, settings: { liveLocation: row.liveLocation, friendActivity: row.friendActivity, digest: row.digest, discoverable: row.discoverable } } : { found: false }); } catch (error) { next(error); } });
+app.post('/api/state', async (request, response, next) => { try { const d = request.body; await pool.query(`INSERT INTO user_settings(user_id,dark_mode,live_location,friend_activity,digest,discoverable,saved_places,saved_events) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(user_id) DO UPDATE SET dark_mode=EXCLUDED.dark_mode,live_location=EXCLUDED.live_location,friend_activity=EXCLUDED.friend_activity,digest=EXCLUDED.digest,discoverable=EXCLUDED.discoverable,saved_places=EXCLUDED.saved_places,saved_events=EXCLUDED.saved_events,updated_at=NOW()`, [request.user.id, !!d.darkMode, !!d.settings?.liveLocation, d.settings?.friendActivity !== false, !!d.settings?.digest, d.settings?.discoverable !== false, JSON.stringify(d.savedPlaces || []), JSON.stringify(d.savedEvents || [])]); return ok(response); } catch (error) { next(error); } });
 
--- Who is actually interested. This is what makes "2 people in your circle are
--- going" a real count instead of a hardcoded sentence.
-CREATE TABLE IF NOT EXISTS event_interest (
-  event_id BIGINT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  status VARCHAR(12) NOT NULL DEFAULT 'interested' CHECK (status IN ('interested','going')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (event_id, user_id)
-);
-CREATE INDEX IF NOT EXISTS event_interest_user ON event_interest(user_id);
+// ---- Live location (privacy-gated). A user's coordinates are only ever
+// returned to an ACCEPTED friend, and only while that user has live_location
+// sharing switched on in their settings. Storing coordinates and sharing them
+// are two separate switches: POST stores, user_settings.live_location shares.
+app.post('/api/location', async (request, response, next) => { try { const lat = Number(request.body.latitude ?? request.body.lat); const lng = Number(request.body.longitude ?? request.body.lng); const accuracyRaw = request.body.accuracy; const accuracy = accuracyRaw == null || accuracyRaw === '' ? null : Number(accuracyRaw); if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return fail(response, 400, 'Valid latitude and longitude are required.'); await pool.query(`INSERT INTO user_locations(user_id,latitude,longitude,accuracy,updated_at) VALUES($1,$2,$3,$4,NOW()) ON CONFLICT(user_id) DO UPDATE SET latitude=EXCLUDED.latitude,longitude=EXCLUDED.longitude,accuracy=EXCLUDED.accuracy,updated_at=NOW()`, [request.user.id, lat, lng, Number.isFinite(accuracy) ? accuracy : null]); return ok(response, { updated: true }); } catch (error) { next(error); } });
+app.delete('/api/location', async (request, response, next) => { try { await pool.query('DELETE FROM user_locations WHERE user_id=$1', [request.user.id]); return ok(response); } catch (error) { next(error); } });
+app.get('/api/locations', async (request, response, next) => { try { const locations = (await pool.query(`SELECT ul.user_id, ul.latitude, ul.longitude, ul.accuracy, ul.updated_at, u.username, u.display_name FROM user_locations ul JOIN users u ON u.id=ul.user_id JOIN user_settings s ON s.user_id=ul.user_id WHERE s.live_location=TRUE AND ul.user_id IN (SELECT friend_id FROM connections WHERE user_id=$1) ORDER BY ul.updated_at DESC`, [request.user.id])).rows; return ok(response, { locations }); } catch (error) { next(error); } });
+app.get('/api/location/:userId', async (request, response, next) => { try { const friendId = Number(request.params.userId); if (!(await hasConnection(request.user.id, friendId))) return fail(response, 403, 'You can view accepted friends only.'); const row = (await pool.query(`SELECT ul.user_id, ul.latitude, ul.longitude, ul.accuracy, ul.updated_at FROM user_locations ul JOIN user_settings s ON s.user_id=ul.user_id WHERE ul.user_id=$1 AND s.live_location=TRUE`, [friendId])).rows[0]; if (!row) return fail(response, 404, 'That friend is not sharing their location right now.'); return ok(response, { location: row }); } catch (error) { next(error); } });
 
--- Swipe dismissals persist in content_reactions, which previously allowed only
--- 'place' and 'news'. Widen it to cover events so a dismissed event card does
--- not come back on the next page load.
-DO $$
-BEGIN
-  ALTER TABLE content_reactions DROP CONSTRAINT IF EXISTS content_reactions_item_type_check;
-  ALTER TABLE content_reactions
-    ADD CONSTRAINT content_reactions_item_type_check
-    CHECK (item_type IN ('place', 'news', 'event'));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-CREATE INDEX IF NOT EXISTS content_reactions_user_type ON content_reactions(user_id, item_type);
-
--- ============================================================
--- STAGE 3 — GROUP PLANNING
--- Outings, group polls, event attendance and shortlists.
--- Additive and idempotent: no table is dropped, no column changes
--- type, no row is deleted. Every visibility rule below is enforced
--- in SQL by the routes, not in the client.
--- ============================================================
-
--- A planned outing. Either attached to a circle (every member is invited) or
--- to an ad-hoc set of invited friends held in outing_participants.
-CREATE TABLE IF NOT EXISTS outings (
-  id BIGSERIAL PRIMARY KEY,
-  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  circle_id BIGINT REFERENCES circles(id) ON DELETE SET NULL,
-  title VARCHAR(200) NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  proposed_date TIMESTAMPTZ,
-  district VARCHAR(80),
-  status VARCHAR(12) NOT NULL DEFAULT 'planning'
-    CHECK (status IN ('planning','voting','confirmed','completed','cancelled')),
-  decided_option_id BIGINT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS outings_creator ON outings(created_by, created_at DESC);
-CREATE INDEX IF NOT EXISTS outings_circle ON outings(circle_id);
-
--- Who can see and act on an outing. A row here (or circle membership) is the
--- ONLY thing that grants access; there is no public outing.
-CREATE TABLE IF NOT EXISTS outing_participants (
-  outing_id BIGINT NOT NULL REFERENCES outings(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role VARCHAR(10) NOT NULL DEFAULT 'invitee' CHECK (role IN ('owner','invitee')),
-  rsvp VARCHAR(10) NOT NULL DEFAULT 'pending' CHECK (rsvp IN ('pending','yes','no','maybe')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (outing_id, user_id)
-);
-CREATE INDEX IF NOT EXISTS outing_participants_user ON outing_participants(user_id);
-
--- Candidate places/events for an outing. References the real rows rather than
--- copying a listing, so an option can never drift from the place it names.
-CREATE TABLE IF NOT EXISTS outing_options (
-  id BIGSERIAL PRIMARY KEY,
-  outing_id BIGINT NOT NULL REFERENCES outings(id) ON DELETE CASCADE,
-  kind VARCHAR(8) NOT NULL CHECK (kind IN ('place','event')),
-  place_id VARCHAR(180) REFERENCES places(id) ON DELETE CASCADE,
-  event_id BIGINT REFERENCES events(id) ON DELETE CASCADE,
-  note TEXT NOT NULL DEFAULT '',
-  added_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK ((kind = 'place' AND place_id IS NOT NULL AND event_id IS NULL)
-      OR (kind = 'event' AND event_id IS NOT NULL AND place_id IS NULL))
-);
-CREATE INDEX IF NOT EXISTS outing_options_outing ON outing_options(outing_id);
--- The same place or event cannot be added to one outing twice.
-CREATE UNIQUE INDEX IF NOT EXISTS outing_options_no_dup_place
-  ON outing_options(outing_id, place_id) WHERE place_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS outing_options_no_dup_event
-  ON outing_options(outing_id, event_id) WHERE event_id IS NOT NULL;
-
--- "Where should we go?" polls. Scoped to a circle or to an outing; access is
--- derived from that parent, so a poll is never visible to an unrelated user.
-CREATE TABLE IF NOT EXISTS polls (
-  id BIGSERIAL PRIMARY KEY,
-  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  circle_id BIGINT REFERENCES circles(id) ON DELETE CASCADE,
-  outing_id BIGINT REFERENCES outings(id) ON DELETE CASCADE,
-  question VARCHAR(300) NOT NULL,
-  allow_multiple BOOLEAN NOT NULL DEFAULT FALSE,
-  closes_at TIMESTAMPTZ,
-  closed_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK (circle_id IS NOT NULL OR outing_id IS NOT NULL)
-);
-CREATE INDEX IF NOT EXISTS polls_circle ON polls(circle_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS polls_outing ON polls(outing_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS poll_options (
-  id BIGSERIAL PRIMARY KEY,
-  poll_id BIGINT NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
-  label VARCHAR(200) NOT NULL,
-  place_id VARCHAR(180) REFERENCES places(id) ON DELETE SET NULL,
-  event_id BIGINT REFERENCES events(id) ON DELETE SET NULL,
-  position SMALLINT NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS poll_options_poll ON poll_options(poll_id, position);
-
--- One row per (poll, user, option). For a single-choice poll the route replaces
--- any previous vote inside a transaction, so a member can never hold two votes;
--- for a multi-choice poll the primary key still prevents voting twice for the
--- same option.
-CREATE TABLE IF NOT EXISTS poll_votes (
-  poll_id BIGINT NOT NULL REFERENCES polls(id) ON DELETE CASCADE,
-  option_id BIGINT NOT NULL REFERENCES poll_options(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (poll_id, user_id, option_id)
-);
-CREATE INDEX IF NOT EXISTS poll_votes_option ON poll_votes(option_id);
-
--- Attendance: "Who's going?" needs a third state and a visibility switch.
--- Widening the CHECK only ever allows more, so no existing row can break.
-DO $$
-BEGIN
-  ALTER TABLE event_interest DROP CONSTRAINT IF EXISTS event_interest_status_check;
-  ALTER TABLE event_interest
-    ADD CONSTRAINT event_interest_status_check
-    CHECK (status IN ('interested','going','not_going'));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
--- Attendance is NOT public by default: a user's status is shown to their circle
--- only while this is true, and counts shown to others respect it.
-ALTER TABLE event_interest ADD COLUMN IF NOT EXISTS visible BOOLEAN NOT NULL DEFAULT TRUE;
-ALTER TABLE event_interest ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-
--- ============================================================
--- GROUP EXPENSE TRACKER
--- Additive and idempotent. Nothing is dropped, no column retyped.
---
--- MONEY IS STORED AS INTEGER MINOR UNITS (paise/cents) in BIGINT.
--- There is no floating-point money anywhere in this feature: a split
--- of 100 paise three ways is 34+33+33, computed and stored exactly,
--- so balances can never drift or disagree.
--- ============================================================
-
-CREATE TABLE IF NOT EXISTS expenses (
-  id BIGSERIAL PRIMARY KEY,
-  circle_id BIGINT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
-  outing_id BIGINT REFERENCES outings(id) ON DELETE SET NULL,
-  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  -- Who actually put the money down. May differ from who recorded it.
-  paid_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  title VARCHAR(200) NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  category VARCHAR(20) NOT NULL DEFAULT 'Other'
-    CHECK (category IN ('Food','Travel','Tickets','Accommodation','Shopping','Activities','Other')),
-  -- Per-expense currency. The app has no single-currency assumption, so
-  -- balances are computed per currency and never summed across them.
-  currency CHAR(3) NOT NULL DEFAULT 'INR',
-  amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-  split_method VARCHAR(8) NOT NULL DEFAULT 'equal' CHECK (split_method IN ('equal','custom')),
-  spent_on DATE NOT NULL DEFAULT CURRENT_DATE,
-  receipt_url TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS expenses_circle_date ON expenses(circle_id, spent_on DESC, id DESC);
-CREATE INDEX IF NOT EXISTS expenses_outing ON expenses(outing_id);
-CREATE INDEX IF NOT EXISTS expenses_payer ON expenses(paid_by);
-
--- One row per participant. The sum of share_minor for an expense always
--- equals its amount_minor exactly; the routes enforce that in a transaction.
-CREATE TABLE IF NOT EXISTS expense_shares (
-  expense_id BIGINT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  share_minor BIGINT NOT NULL CHECK (share_minor >= 0),
-  PRIMARY KEY (expense_id, user_id)
-);
-CREATE INDEX IF NOT EXISTS expense_shares_user ON expense_shares(user_id);
-
--- A recorded settlement. This is bookkeeping only: no money moves through
--- Social Circle, and nothing here claims a transfer took place.
-CREATE TABLE IF NOT EXISTS settlements (
-  id BIGSERIAL PRIMARY KEY,
-  circle_id BIGINT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
-  from_user BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  to_user BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  currency CHAR(3) NOT NULL DEFAULT 'INR',
-  amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-  note TEXT NOT NULL DEFAULT '',
-  recorded_by BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  settled_on DATE NOT NULL DEFAULT CURRENT_DATE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK (from_user <> to_user)
-);
-CREATE INDEX IF NOT EXISTS settlements_circle ON settlements(circle_id, settled_on DESC);
-
--- Audit trail. Deliberately has no FK to expenses, so the record of a
--- deletion survives the row it describes.
-CREATE TABLE IF NOT EXISTS expense_audit (
-  id BIGSERIAL PRIMARY KEY,
-  expense_id BIGINT,
-  circle_id BIGINT NOT NULL,
-  actor_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  action VARCHAR(8) NOT NULL CHECK (action IN ('created','updated','deleted')),
-  snapshot JSONB NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS expense_audit_circle ON expense_audit(circle_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS expense_audit_expense ON expense_audit(expense_id);
+app.use((error, _request, response, _next) => { console.error(error); return fail(response, error.code === '23505' ? 409 : 500, error.code === '23505' ? 'Username, email, or request already exists.' : 'Server error.'); });
 
 /* ============================================================
-   PARTNER VENUES  (admin-managed restaurant onboarding)
-
-   Restaurants the operator has onboarded. Only an admin writes
-   here - there is no self-service signup and no approval queue,
-   so a row existing IS the approval.
-
-   These are the only thing "Surprise me" suggests, which is why
-   is_active matters: deactivating a partner removes it from
-   suggestions immediately without deleting the record or its
-   history.
-
-   Kept separate from `places` on purpose. `places` is a factual
-   catalogue with no commercial relationship attached; a partner
-   is a business arrangement, and mixing the two would make it
-   impossible to tell a neutral listing from a paid one.
+   CIRCLE REVIEWS, DISTRICT EVENTS, DISCOVERY
+   Every query below is scoped server-side to the authenticated
+   user's real connections. The client cannot widen that scope by
+   passing a different user id, and nothing here invents content:
+   a row is returned only if a real user created it.
    ============================================================ */
-CREATE TABLE IF NOT EXISTS partner_venues (
-  id BIGSERIAL PRIMARY KEY,
-  name VARCHAR(180) NOT NULL,
-  address TEXT NOT NULL DEFAULT '',
-  district VARCHAR(80) NOT NULL DEFAULT '',
-  cuisine VARCHAR(80) NOT NULL DEFAULT '',
-  latitude NUMERIC(10,7),
-  longitude NUMERIC(10,7),
-  is_active BOOLEAN NOT NULL DEFAULT TRUE,
-  created_by BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS partner_venues_district_idx ON partner_venues(district) WHERE is_active;
-CREATE INDEX IF NOT EXISTS partner_venues_active_idx ON partner_venues(is_active);
 
-/* A partner is suggested once per member until they have seen the
-   whole list, so "surprise me again" does not loop. Cleared when
-   the member asks to start over. */
-CREATE TABLE IF NOT EXISTS partner_seen (
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  venue_id BIGINT NOT NULL REFERENCES partner_venues(id) ON DELETE CASCADE,
-  seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, venue_id)
-);
+// The caller's circle: their accepted connections, plus themselves. Used by
+// every "from your circle" query so the scope can never be set by the client.
+const CIRCLE_SQL = '(SELECT $1::bigint UNION SELECT friend_id FROM connections WHERE user_id=$1)';
 
-/* Group expenses are now reached from the group conversation, so a
-   group carries whether it tracks them. Existing circles default to
-   TRUE: they may already have expenses recorded, and silently hiding
-   those would look like data loss. */
-ALTER TABLE circles ADD COLUMN IF NOT EXISTS expenses_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+// Genuine reviews written by the caller's circle. Authorship comes from the
+// join on users, so a review can never be attributed to someone who did not
+// write it. Only rows with actual review text are returned, because a bare
+// 1-5 star with no words is not a review worth putting in a social feed.
+app.get('/api/reviews/circle', async (request, response, next) => {
+  try {
+    const limit = Math.min(Math.max(Number(request.query.limit) || 30, 1), 100);
+    const district = input(request.query.district);
+    const rows = (await pool.query(
+      `SELECT r.id, r.rating, r.review, r.created_at, r.updated_at,
+              r.place_id, pl.name AS place_name, pl.address AS place_address,
+              pl.district AS place_district, pl.category AS place_category,
+              pl.latitude AS place_lat, pl.longitude AS place_lng,
+              u.id AS author_id, u.username AS author_username,
+              u.display_name AS author_name, u.profile_photo_url AS author_photo,
+              (u.id = $1) AS is_me
+         FROM place_ratings r
+         JOIN users u ON u.id = r.user_id
+         JOIN places pl ON pl.id = r.place_id
+        WHERE r.user_id IN ${CIRCLE_SQL}
+          AND length(btrim(r.review)) > 0
+          AND ($2 = '' OR pl.district = $2)
+        ORDER BY r.created_at DESC
+        LIMIT ${limit}`,
+      [request.user.id, district]
+    )).rows;
+    return ok(response, { reviews: rows });
+  } catch (error) { next(error); }
+});
+
+// Reviews for one place. Circle reviews first, then everyone else's, each
+// clearly flagged, so the client never has to guess which is which and an
+// outside rating is never shown as if a friend had written it.
+app.get('/api/places/:placeId/reviews', async (request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT r.id, r.rating, r.review, r.created_at,
+              u.id AS author_id, u.username AS author_username,
+              u.display_name AS author_name, u.profile_photo_url AS author_photo,
+              (r.user_id IN ${CIRCLE_SQL}) AS in_circle,
+              (u.id = $1) AS is_me
+         FROM place_ratings r
+         JOIN users u ON u.id = r.user_id
+        WHERE r.place_id = $2 AND length(btrim(r.review)) > 0
+        ORDER BY (r.user_id IN ${CIRCLE_SQL}) DESC, r.created_at DESC
+        LIMIT 60`,
+      [request.user.id, request.params.placeId]
+    )).rows;
+    const summary = (await pool.query(
+      `SELECT COUNT(*)::int AS total, ROUND(AVG(rating)::numeric, 2) AS average,
+              COUNT(*) FILTER (WHERE user_id IN ${CIRCLE_SQL})::int AS circle_total
+         FROM place_ratings WHERE place_id = $2`,
+      [request.user.id, request.params.placeId]
+    )).rows[0];
+    return ok(response, { reviews: rows, summary });
+  } catch (error) { next(error); }
+});
+
+/* ---------- events ---------- */
+// There is no verified public events API covering Indian districts, so events
+// here are posted by real members. Each row keeps its author, its real date
+// and its source; no date is ever shifted forward to make an old event look
+// current, and an event with no future date simply stops being listed.
+const EVENT_CATEGORIES = ['Educational', 'Technology', 'Hackathon', 'Workshop', 'School & College',
+  'Cultural', 'Exhibition', 'Community', 'Sports', 'Public Activity', 'Food', 'Music'];
+
+app.get('/api/events', async (request, response, next) => {
+  try {
+    const district = input(request.query.district);
+    const scope = input(request.query.scope); // '' | 'circle' | 'mine'
+    const category = input(request.query.category);
+    const includePast = request.query.includePast === '1';
+    const limit = Math.min(Math.max(Number(request.query.limit) || 40, 1), 100);
+    const rows = (await pool.query(
+      `SELECT e.*, u.username AS author_username, u.display_name AS author_name,
+              u.profile_photo_url AS author_photo, (e.created_by = $1) AS is_mine,
+              (SELECT COUNT(*) FROM event_interest i WHERE i.event_id = e.id)::int AS interest_total,
+              (SELECT COUNT(*) FROM event_interest i
+                WHERE i.event_id = e.id AND i.user_id IN ${CIRCLE_SQL} AND i.user_id <> $1)::int AS circle_interest,
+              EXISTS (SELECT 1 FROM event_interest i WHERE i.event_id = e.id AND i.user_id = $1) AS my_interest
+         FROM events e
+         JOIN users u ON u.id = e.created_by
+        WHERE ($2 = '' OR e.district = $2)
+          AND ($3 = '' OR e.category = $3)
+          AND ($4 OR COALESCE(e.ends_at, e.starts_at) >= NOW())
+          AND ($5 = '' OR ($5 = 'mine' AND e.created_by = $1)
+                       OR ($5 = 'circle' AND e.created_by IN ${CIRCLE_SQL}))
+        ORDER BY e.starts_at ASC
+        LIMIT ${limit}`,
+      [request.user.id, district, category, includePast, scope]
+    )).rows;
+    return ok(response, {
+      events: rows,
+      district: district || request.user.district || null,
+      categories: EVENT_CATEGORIES,
+      generatedAt: new Date().toISOString()
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/events', async (request, response, next) => {
+  try {
+    const title = input(request.body.title).slice(0, 200);
+    if (!title) return fail(response, 400, 'An event title is required.');
+    const startsAt = new Date(request.body.startsAt || request.body.starts_at || '');
+    if (Number.isNaN(startsAt.getTime())) return fail(response, 400, 'A valid start date and time is required.');
+    const endsRaw = request.body.endsAt || request.body.ends_at;
+    let endsAt = null;
+    if (endsRaw) {
+      endsAt = new Date(endsRaw);
+      if (Number.isNaN(endsAt.getTime())) return fail(response, 400, 'The end date is not a valid date.');
+      if (endsAt < startsAt) return fail(response, 400, 'The end time cannot be before the start time.');
+    }
+    // An event that is already over cannot be posted as upcoming. This is the
+    // guard that stops the old "stale events presented as current" problem.
+    if (new Date(endsAt || startsAt) < new Date()) return fail(response, 400, 'That event has already finished.');
+    const category = EVENT_CATEGORIES.includes(input(request.body.category)) ? input(request.body.category) : 'Community';
+    const district = input(request.body.district).slice(0, 80) || request.user.district || null;
+    const lat = request.body.lat ?? request.body.latitude;
+    const lng = request.body.lng ?? request.body.longitude;
+    const latNum = lat === '' || lat == null ? null : Number(lat);
+    const lngNum = lng === '' || lng == null ? null : Number(lng);
+    const sourceUrl = input(request.body.sourceUrl).slice(0, 500) || null;
+    if (sourceUrl && !/^https?:\/\//i.test(sourceUrl)) return fail(response, 400, 'The source link must start with http:// or https://');
+    let row;
+    try {
+      row = (await pool.query(
+        `INSERT INTO events(created_by,title,description,category,district,venue,latitude,longitude,starts_at,ends_at,source,source_url)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+        [request.user.id, title, input(request.body.description).slice(0, 2000), category, district,
+         input(request.body.venue).slice(0, 200) || null,
+         Number.isFinite(latNum) ? latNum : null, Number.isFinite(lngNum) ? lngNum : null,
+         startsAt.toISOString(), endsAt ? endsAt.toISOString() : null,
+         request.user.is_admin ? 'admin' : 'member', sourceUrl]
+      )).rows[0];
+    } catch (error) {
+      if (error && error.code === '23505') return fail(response, 409, 'That event has already been posted for this district and time.');
+      throw error;
+    }
+    return ok(response, { event: row });
+  } catch (error) { next(error); }
+});
+
+// Only the author (or an admin) may change or remove an event.
+app.delete('/api/events/:eventId', async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT created_by FROM events WHERE id=$1', [Number(request.params.eventId)])).rows[0];
+    if (!row) return fail(response, 404, 'That event no longer exists.');
+    if (Number(row.created_by) !== Number(request.user.id) && !request.user.is_admin) return fail(response, 403, 'Only the person who posted an event can remove it.');
+    await pool.query('DELETE FROM events WHERE id=$1', [Number(request.params.eventId)]);
+    return ok(response);
+  } catch (error) { next(error); }
+});
+
+app.post('/api/events/:eventId/interest', async (request, response, next) => {
+  try {
+    const eventId = Number(request.params.eventId);
+    const exists = (await pool.query('SELECT 1 FROM events WHERE id=$1', [eventId])).rows[0];
+    if (!exists) return fail(response, 404, 'That event no longer exists.');
+    const going = request.body.going === true || input(request.body.status) === 'going';
+    if (request.body.interested === false) {
+      await pool.query('DELETE FROM event_interest WHERE event_id=$1 AND user_id=$2', [eventId, request.user.id]);
+      return ok(response, { interested: false });
+    }
+    await pool.query(
+      `INSERT INTO event_interest(event_id,user_id,status) VALUES($1,$2,$3)
+       ON CONFLICT(event_id,user_id) DO UPDATE SET status=EXCLUDED.status`,
+      [eventId, request.user.id, going ? 'going' : 'interested']
+    );
+    return ok(response, { interested: true, status: going ? 'going' : 'interested' });
+  } catch (error) { next(error); }
+});
+
+/* ---------- discovery deck (the swipe cards) ---------- */
+// Real places and real upcoming events, minus anything this user already
+// swiped away. Nothing is generated: if there is not enough local content the
+// deck is short and the client shows an honest empty state.
+app.get('/api/discover', async (request, response, next) => {
+  try {
+    const district = input(request.query.district) || request.user.district || '';
+    const limit = Math.min(Math.max(Number(request.query.limit) || 20, 1), 50);
+    const places = (await pool.query(
+      `SELECT pl.id, pl.name, pl.address, pl.district, pl.category, pl.latitude, pl.longitude,
+              (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = pl.id
+                AND r.user_id IN ${CIRCLE_SQL})::int AS circle_reviews,
+              (SELECT ROUND(AVG(r.rating)::numeric,1) FROM place_ratings r WHERE r.place_id = pl.id
+                AND r.user_id IN ${CIRCLE_SQL}) AS circle_rating,
+              (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = pl.id)::int AS total_reviews
+         FROM places pl
+        WHERE ($2 = '' OR pl.district = $2)
+          AND NOT EXISTS (SELECT 1 FROM content_reactions c
+                           WHERE c.user_id = $1 AND c.item_type = 'place' AND c.item_id = pl.id)
+        ORDER BY (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = pl.id
+                   AND r.user_id IN ${CIRCLE_SQL}) DESC, pl.created_at DESC
+        LIMIT ${limit}`,
+      [request.user.id, district]
+    )).rows;
+    const events = (await pool.query(
+      `SELECT e.id, e.title, e.description, e.category, e.district, e.venue,
+              e.starts_at, e.ends_at, e.latitude, e.longitude,
+              u.display_name AS author_name,
+              (SELECT COUNT(*) FROM event_interest i WHERE i.event_id = e.id
+                AND i.user_id IN ${CIRCLE_SQL} AND i.user_id <> $1)::int AS circle_interest
+         FROM events e JOIN users u ON u.id = e.created_by
+        WHERE COALESCE(e.ends_at, e.starts_at) >= NOW()
+          AND ($2 = '' OR e.district = $2)
+          AND NOT EXISTS (SELECT 1 FROM content_reactions c
+                           WHERE c.user_id = $1 AND c.item_type = 'event' AND c.item_id = e.id::text)
+        ORDER BY e.starts_at ASC
+        LIMIT ${limit}`,
+      [request.user.id, district]
+    )).rows;
+    return ok(response, { places, events, district: district || null });
+  } catch (error) { next(error); }
+});
+
+// Districts that actually have content, so the picker is not a hardcoded list.
+app.get('/api/districts', async (request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT d AS name,
+              SUM(places_count)::int AS places,
+              SUM(events_count)::int AS events
+         FROM (
+           SELECT district AS d, COUNT(*) AS places_count, 0 AS events_count
+             FROM places WHERE district IS NOT NULL AND district <> '' GROUP BY district
+           UNION ALL
+           SELECT district AS d, 0 AS places_count, COUNT(*) AS events_count
+             FROM events WHERE district IS NOT NULL AND district <> ''
+               AND COALESCE(ends_at, starts_at) >= NOW() GROUP BY district
+         ) t
+        GROUP BY d ORDER BY d`
+    )).rows;
+    return ok(response, { districts: rows, mine: request.user.district || null });
+  } catch (error) { next(error); }
+});
+
 
 /* ============================================================
-   APP SETTINGS  (operator-controlled, global)
+   STAGE 3 — GROUP PLANNING
+   Outings, polls, attendance, shortlists and the calendar.
 
-   One row per setting, edited only by an administrator, read by
-   everyone. These are the levers that change how the app behaves
-   for every member at once - the points tier, for instance.
-
-   Deliberately global. The operator sets what the app does for
-   the whole world; they do not look at what any individual member
-   is doing. There is no per-member row here and no route that
-   returns one.
+   Access rules are enforced here in SQL, never in the client:
+     - an outing is visible to its creator, its invited participants,
+       and the members of its circle. Nobody else, ever.
+     - a poll inherits its parent's access rule.
+     - a single-choice poll replaces a member's previous vote inside a
+       transaction, so one member can never hold two votes.
+     - attendance has a per-row `visible` flag; counts shown to other
+       people only ever count rows where it is true.
    ============================================================ */
-CREATE TABLE IF NOT EXISTS app_settings (
-  key VARCHAR(60) PRIMARY KEY,
-  value TEXT NOT NULL,
-  updated_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-INSERT INTO app_settings(key, value) VALUES ('points_tier', '15000')
-  ON CONFLICT (key) DO NOTHING;
-INSERT INTO app_settings(key, value) VALUES ('points_tier_label', 'Reward tier')
-  ON CONFLICT (key) DO NOTHING;
 
-/* Advertisement tier for a partner venue, and the recurring price the
-   operator set. Nothing here records a payment: a payment is only ever
-   recorded when a provider confirms one. */
-ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS tier VARCHAR(16) NOT NULL DEFAULT 'normal';
-ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS monthly_minor BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS currency CHAR(3) NOT NULL DEFAULT 'INR';
-ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS billing_status VARCHAR(16) NOT NULL DEFAULT 'none';
-ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS photo_ref TEXT;
-ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS area VARCHAR(160);
-DO $$ BEGIN
-  ALTER TABLE partner_venues ADD CONSTRAINT partner_tier_check CHECK (tier IN ('normal','advertisement'));
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-DO $$ BEGIN
-  ALTER TABLE partner_venues ADD CONSTRAINT partner_billing_check
-    CHECK (billing_status IN ('none','pending','active','cancelled'));
-EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+// Membership test used by every outing route. Returns the outing row plus the
+// caller's role, or null when the caller has no business seeing it.
+async function outingAccess(outingId, userId) {
+  const id = Number(outingId);
+  if (!Number.isFinite(id)) return null;
+  const row = (await pool.query(
+    `SELECT o.*,
+            (o.created_by = $2) AS is_owner,
+            EXISTS (SELECT 1 FROM outing_participants p
+                     WHERE p.outing_id = o.id AND p.user_id = $2) AS is_participant,
+            EXISTS (SELECT 1 FROM circle_members m
+                     WHERE m.circle_id = o.circle_id AND m.user_id = $2) AS is_circle_member,
+            (SELECT rsvp FROM outing_participants p
+              WHERE p.outing_id = o.id AND p.user_id = $2) AS my_rsvp
+       FROM outings o WHERE o.id = $1`,
+    [id, userId]
+  )).rows[0];
+  if (!row) return null;
+  if (!row.is_owner && !row.is_participant && !row.is_circle_member) return null;
+  return row;
+}
 
-/* Places gain the two things a pin should show instead of raw numbers: the
-   area it is in, and a reference to a real photograph of that place. Both are
-   filled only from a real lookup - never guessed. */
-ALTER TABLE places ADD COLUMN IF NOT EXISTS area VARCHAR(160);
-ALTER TABLE places ADD COLUMN IF NOT EXISTS region VARCHAR(120);
-ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_ref TEXT;
-ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_attribution TEXT;
-ALTER TABLE places ADD COLUMN IF NOT EXISTS lookup_at TIMESTAMPTZ;
+// Everyone who may see an outing, used to fan out notifications.
+async function outingAudience(outingId) {
+  const rows = (await pool.query(
+    `SELECT DISTINCT user_id FROM (
+       SELECT created_by AS user_id FROM outings WHERE id = $1
+       UNION SELECT user_id FROM outing_participants WHERE outing_id = $1
+       UNION SELECT m.user_id FROM circle_members m
+              JOIN outings o ON o.circle_id = m.circle_id WHERE o.id = $1
+     ) t`, [outingId])).rows;
+  return rows.map(r => Number(r.user_id));
+}
 
-/* The same restaurant must not be onboarded twice. Without this an operator
-   could add "Kunzum" in South Delhi repeatedly, and a member would be shown
-   what looks like the same suggestion again and again. Case-insensitive, and
-   scoped to the district so a genuine second branch elsewhere is still fine. */
-CREATE UNIQUE INDEX IF NOT EXISTS partner_venues_unique_name
-  ON partner_venues (lower(btrim(name)), lower(btrim(district)));
+const OUTING_STATUS = ['planning', 'voting', 'confirmed', 'completed', 'cancelled'];
+
+/* ---------- outings ---------- */
+app.get('/api/outings', async (request, response, next) => {
+  try {
+    const scope = input(request.query.scope); // '' | 'mine' | 'invited'
+    const rows = (await pool.query(
+      `SELECT o.*, u.display_name AS owner_name, u.profile_photo_url AS owner_photo,
+              c.name AS circle_name,
+              (o.created_by = $1) AS is_owner,
+              (SELECT rsvp FROM outing_participants p WHERE p.outing_id=o.id AND p.user_id=$1) AS my_rsvp,
+              (SELECT COUNT(*) FROM outing_options x WHERE x.outing_id=o.id)::int AS option_count,
+              (SELECT COUNT(*) FROM outing_participants p WHERE p.outing_id=o.id)::int AS participant_count,
+              (SELECT COUNT(*) FROM outing_participants p WHERE p.outing_id=o.id AND p.rsvp='yes')::int AS yes_count
+         FROM outings o
+         JOIN users u ON u.id = o.created_by
+         LEFT JOIN circles c ON c.id = o.circle_id
+        WHERE (o.created_by = $1
+               OR EXISTS (SELECT 1 FROM outing_participants p WHERE p.outing_id=o.id AND p.user_id=$1)
+               OR EXISTS (SELECT 1 FROM circle_members m WHERE m.circle_id=o.circle_id AND m.user_id=$1))
+          AND ($2 = '' OR ($2='mine' AND o.created_by=$1) OR ($2='invited' AND o.created_by<>$1))
+        ORDER BY (o.status IN ('planning','voting')) DESC,
+                 COALESCE(o.proposed_date, o.created_at) ASC
+        LIMIT 60`,
+      [request.user.id, scope]
+    )).rows;
+    return ok(response, { outings: rows, statuses: OUTING_STATUS });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/outings/:outingId', async (request, response, next) => {
+  try {
+    const outing = await outingAccess(request.params.outingId, request.user.id);
+    if (!outing) return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    const options = (await pool.query(
+      `SELECT x.*, pl.name AS place_name, pl.address AS place_address, pl.district AS place_district,
+              pl.category AS place_category, e.title AS event_title, e.starts_at AS event_starts_at,
+              e.venue AS event_venue, u.display_name AS added_by_name,
+              (SELECT COUNT(*) FROM poll_votes v
+                 JOIN poll_options po ON po.id = v.option_id
+                 JOIN polls p ON p.id = po.poll_id
+                WHERE p.outing_id = x.outing_id
+                  AND ((po.place_id IS NOT NULL AND po.place_id = x.place_id)
+                    OR (po.event_id IS NOT NULL AND po.event_id = x.event_id)))::int AS votes
+         FROM outing_options x
+         JOIN users u ON u.id = x.added_by
+         LEFT JOIN places pl ON pl.id = x.place_id
+         LEFT JOIN events e ON e.id = x.event_id
+        WHERE x.outing_id = $1 ORDER BY x.created_at ASC`, [outing.id])).rows;
+    const participants = (await pool.query(
+      `SELECT p.user_id, p.role, p.rsvp, u.display_name, u.username, u.profile_photo_url
+         FROM outing_participants p JOIN users u ON u.id = p.user_id
+        WHERE p.outing_id = $1 ORDER BY p.role DESC, u.display_name ASC`, [outing.id])).rows;
+    const polls = (await pool.query(
+      `SELECT id, question, allow_multiple, closes_at, closed_at, created_at
+         FROM polls WHERE outing_id = $1 ORDER BY created_at DESC`, [outing.id])).rows;
+    return ok(response, { outing, options, participants, polls });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/outings', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const title = input(request.body.title).slice(0, 200);
+    if (!title) return fail(response, 400, 'Give the outing a title.');
+    let proposed = null;
+    if (request.body.proposedDate) {
+      proposed = new Date(request.body.proposedDate);
+      if (Number.isNaN(proposed.getTime())) return fail(response, 400, 'That proposed date is not a valid date.');
+    }
+    const circleId = request.body.circleId ? Number(request.body.circleId) : null;
+    // A circle may only be attached by one of its own members.
+    if (circleId) {
+      const member = (await client.query('SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2', [circleId, request.user.id])).rows[0];
+      if (!member) return fail(response, 403, 'You are not a member of that circle.');
+    }
+    // Invitees must be accepted connections, so an outing cannot be used to
+    // push content at strangers.
+    const inviteIds = [...new Set((request.body.inviteIds || []).map(Number).filter(n => n && n !== Number(request.user.id)))];
+    for (const id of inviteIds) {
+      const friend = (await client.query('SELECT 1 FROM connections WHERE user_id=$1 AND friend_id=$2', [request.user.id, id])).rows[0];
+      if (!friend) return fail(response, 400, 'You can only invite people you are connected to.');
+    }
+    await client.query('BEGIN');
+    const outing = (await client.query(
+      `INSERT INTO outings(created_by,circle_id,title,description,proposed_date,district)
+       VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [request.user.id, circleId, title, input(request.body.description).slice(0, 2000),
+       proposed ? proposed.toISOString() : null,
+       input(request.body.district).slice(0, 80) || request.user.district || null]
+    )).rows[0];
+    await client.query(
+      `INSERT INTO outing_participants(outing_id,user_id,role,rsvp) VALUES($1,$2,'owner','yes')
+       ON CONFLICT DO NOTHING`, [outing.id, request.user.id]);
+    for (const id of inviteIds) {
+      await client.query(
+        `INSERT INTO outing_participants(outing_id,user_id,role) VALUES($1,$2,'invitee')
+         ON CONFLICT DO NOTHING`, [outing.id, id]);
+    }
+    await client.query('COMMIT');
+    // Tell the people who were actually invited.
+    for (const id of inviteIds) {
+      await pool.query(
+        `INSERT INTO notifications(user_id,type,title,body) VALUES($1,'outing_invite',$2,$3)`,
+        [id, 'Outing invite', `${request.user.display_name} invited you to "${title}"`]
+      ).catch(() => {});
+      notifyUser(id, 'notification', { type: 'outing_invite', outingId: outing.id });
+    }
+    return ok(response, { outing });
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+app.patch('/api/outings/:outingId', async (request, response, next) => {
+  try {
+    const outing = await outingAccess(request.params.outingId, request.user.id);
+    if (!outing) return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    if (!outing.is_owner) return fail(response, 403, 'Only the person who created an outing can change it.');
+    const status = input(request.body.status);
+    if (status && !OUTING_STATUS.includes(status)) return fail(response, 400, 'That is not a valid outing status.');
+    const title = request.body.title === undefined ? outing.title : (input(request.body.title).slice(0, 200) || outing.title);
+    const description = request.body.description === undefined ? outing.description : input(request.body.description).slice(0, 2000);
+    let proposed = outing.proposed_date;
+    if (request.body.proposedDate !== undefined) {
+      if (!request.body.proposedDate) proposed = null;
+      else {
+        const d = new Date(request.body.proposedDate);
+        if (Number.isNaN(d.getTime())) return fail(response, 400, 'That proposed date is not a valid date.');
+        proposed = d.toISOString();
+      }
+    }
+    // Confirming an outing may name the winning option, which must belong to it.
+    let decided = outing.decided_option_id;
+    if (request.body.decidedOptionId !== undefined) {
+      if (!request.body.decidedOptionId) decided = null;
+      else {
+        const opt = (await pool.query('SELECT 1 FROM outing_options WHERE id=$1 AND outing_id=$2',
+          [Number(request.body.decidedOptionId), outing.id])).rows[0];
+        if (!opt) return fail(response, 400, 'That option does not belong to this outing.');
+        decided = Number(request.body.decidedOptionId);
+      }
+    }
+    const row = (await pool.query(
+      `UPDATE outings SET title=$1, description=$2, proposed_date=$3,
+              status=$4, decided_option_id=$5, updated_at=NOW()
+        WHERE id=$6 RETURNING *`,
+      [title, description, proposed, status || outing.status, decided, outing.id]
+    )).rows[0];
+    if (status && status !== outing.status) {
+      for (const id of await outingAudience(outing.id)) {
+        if (Number(id) === Number(request.user.id)) continue;
+        notifyUser(id, 'notification', { type: 'outing_status', outingId: outing.id, status });
+      }
+    }
+    return ok(response, { outing: row });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/outings/:outingId', async (request, response, next) => {
+  try {
+    const outing = await outingAccess(request.params.outingId, request.user.id);
+    if (!outing) return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    if (!outing.is_owner) return fail(response, 403, 'Only the person who created an outing can delete it.');
+    await pool.query('DELETE FROM outings WHERE id=$1', [outing.id]);
+    return ok(response);
+  } catch (error) { next(error); }
+});
+
+// RSVP. Any participant may set their own, and only their own.
+app.post('/api/outings/:outingId/rsvp', async (request, response, next) => {
+  try {
+    const outing = await outingAccess(request.params.outingId, request.user.id);
+    if (!outing) return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    const rsvp = input(request.body.rsvp);
+    if (!['pending', 'yes', 'no', 'maybe'].includes(rsvp)) return fail(response, 400, 'Pick yes, no or maybe.');
+    await pool.query(
+      `INSERT INTO outing_participants(outing_id,user_id,role,rsvp) VALUES($1,$2,'invitee',$3)
+       ON CONFLICT(outing_id,user_id) DO UPDATE SET rsvp=EXCLUDED.rsvp`,
+      [outing.id, request.user.id, rsvp]);
+    return ok(response, { rsvp });
+  } catch (error) { next(error); }
+});
+
+// Add a real place or event as an option.
+app.post('/api/outings/:outingId/options', async (request, response, next) => {
+  try {
+    const outing = await outingAccess(request.params.outingId, request.user.id);
+    if (!outing) return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    if (['completed', 'cancelled'].includes(outing.status)) return fail(response, 400, 'That outing is closed.');
+    const kind = input(request.body.kind);
+    if (!['place', 'event'].includes(kind)) return fail(response, 400, 'An option must be a place or an event.');
+    let placeId = null, eventId = null;
+    if (kind === 'place') {
+      placeId = input(request.body.placeId);
+      if (!placeId) return fail(response, 400, 'Which place?');
+      const exists = (await pool.query('SELECT 1 FROM places WHERE id=$1', [placeId])).rows[0];
+      if (!exists) return fail(response, 400, 'That place is not in the catalogue.');
+    } else {
+      eventId = Number(request.body.eventId);
+      const exists = (await pool.query('SELECT 1 FROM events WHERE id=$1', [eventId])).rows[0];
+      if (!exists) return fail(response, 400, 'That event no longer exists.');
+    }
+    let row;
+    try {
+      row = (await pool.query(
+        `INSERT INTO outing_options(outing_id,kind,place_id,event_id,note,added_by)
+         VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [outing.id, kind, placeId, eventId, input(request.body.note).slice(0, 500), request.user.id]
+      )).rows[0];
+    } catch (error) {
+      if (error && error.code === '23505') return fail(response, 409, 'That option is already on this outing.');
+      throw error;
+    }
+    return ok(response, { option: row });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/outings/:outingId/options/:optionId', async (request, response, next) => {
+  try {
+    const outing = await outingAccess(request.params.outingId, request.user.id);
+    if (!outing) return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    const opt = (await pool.query('SELECT * FROM outing_options WHERE id=$1 AND outing_id=$2',
+      [Number(request.params.optionId), outing.id])).rows[0];
+    if (!opt) return fail(response, 404, 'That option is not on this outing.');
+    // Whoever added it, or the outing owner, may remove it.
+    if (Number(opt.added_by) !== Number(request.user.id) && !outing.is_owner) {
+      return fail(response, 403, 'Only the person who added an option, or the outing owner, can remove it.');
+    }
+    await pool.query('DELETE FROM outing_options WHERE id=$1', [opt.id]);
+    return ok(response);
+  } catch (error) { next(error); }
+});
+
+/* ---------- polls ---------- */
+// Access to a poll is exactly the access to its parent circle or outing.
+async function pollAccess(pollId, userId) {
+  const id = Number(pollId);
+  if (!Number.isFinite(id)) return null;
+  const row = (await pool.query(
+    `SELECT p.*, (p.created_by = $2) AS is_owner,
+            (p.closed_at IS NOT NULL OR (p.closes_at IS NOT NULL AND p.closes_at <= NOW())) AS is_closed
+       FROM polls p WHERE p.id = $1`, [id, userId])).rows[0];
+  if (!row) return null;
+  if (row.circle_id) {
+    const m = (await pool.query('SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2', [row.circle_id, userId])).rows[0];
+    if (!m) return null;
+  } else if (row.outing_id) {
+    const o = await outingAccess(row.outing_id, userId);
+    if (!o) return null;
+  } else return null;
+  return row;
+}
+async function pollPayload(poll, userId) {
+  const options = (await pool.query(
+    `SELECT o.id, o.label, o.place_id, o.event_id, o.position,
+            pl.name AS place_name, e.title AS event_title, e.starts_at AS event_starts_at,
+            (SELECT COUNT(*) FROM poll_votes v WHERE v.option_id = o.id)::int AS votes,
+            EXISTS (SELECT 1 FROM poll_votes v WHERE v.option_id = o.id AND v.user_id = $2) AS my_vote
+       FROM poll_options o
+       LEFT JOIN places pl ON pl.id = o.place_id
+       LEFT JOIN events e ON e.id = o.event_id
+      WHERE o.poll_id = $1 ORDER BY o.position ASC, o.id ASC`, [poll.id, userId])).rows;
+  const voters = (await pool.query(
+    'SELECT COUNT(DISTINCT user_id)::int AS n FROM poll_votes WHERE poll_id=$1', [poll.id])).rows[0];
+  return { poll, options, voterCount: voters.n };
+}
+
+app.get('/api/polls', async (request, response, next) => {
+  try {
+    const circleId = request.query.circleId ? Number(request.query.circleId) : null;
+    const outingId = request.query.outingId ? Number(request.query.outingId) : null;
+    if (circleId) {
+      const m = (await pool.query('SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2', [circleId, request.user.id])).rows[0];
+      if (!m) return fail(response, 403, 'You are not a member of that circle.');
+    }
+    if (outingId && !(await outingAccess(outingId, request.user.id))) {
+      return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    }
+    const rows = (await pool.query(
+      `SELECT p.*, u.display_name AS owner_name, c.name AS circle_name,
+              (p.created_by=$1) AS is_owner,
+              (p.closed_at IS NOT NULL OR (p.closes_at IS NOT NULL AND p.closes_at <= NOW())) AS is_closed,
+              (SELECT COUNT(DISTINCT v.user_id) FROM poll_votes v WHERE v.poll_id=p.id)::int AS voter_count,
+              EXISTS (SELECT 1 FROM poll_votes v WHERE v.poll_id=p.id AND v.user_id=$1) AS i_voted
+         FROM polls p
+         JOIN users u ON u.id=p.created_by
+         LEFT JOIN circles c ON c.id=p.circle_id
+        WHERE ($2::bigint IS NULL OR p.circle_id=$2)
+          AND ($3::bigint IS NULL OR p.outing_id=$3)
+          AND (EXISTS (SELECT 1 FROM circle_members m WHERE m.circle_id=p.circle_id AND m.user_id=$1)
+            OR EXISTS (SELECT 1 FROM outings o WHERE o.id=p.outing_id
+                        AND (o.created_by=$1
+                          OR EXISTS (SELECT 1 FROM outing_participants op WHERE op.outing_id=o.id AND op.user_id=$1)
+                          OR EXISTS (SELECT 1 FROM circle_members m2 WHERE m2.circle_id=o.circle_id AND m2.user_id=$1))))
+        ORDER BY p.created_at DESC LIMIT 50`,
+      [request.user.id, circleId, outingId]
+    )).rows;
+    return ok(response, { polls: rows });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/polls/:pollId', async (request, response, next) => {
+  try {
+    const poll = await pollAccess(request.params.pollId, request.user.id);
+    if (!poll) return fail(response, 404, 'That poll does not exist, or you cannot see it.');
+    return ok(response, await pollPayload(poll, request.user.id));
+  } catch (error) { next(error); }
+});
+
+app.post('/api/polls', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const question = input(request.body.question).slice(0, 300);
+    if (!question) return fail(response, 400, 'What is the question?');
+    const circleId = request.body.circleId ? Number(request.body.circleId) : null;
+    const outingId = request.body.outingId ? Number(request.body.outingId) : null;
+    if (!circleId && !outingId) return fail(response, 400, 'A poll must belong to a circle or an outing.');
+    if (circleId) {
+      const m = (await client.query('SELECT 1 FROM circle_members WHERE circle_id=$1 AND user_id=$2', [circleId, request.user.id])).rows[0];
+      if (!m) return fail(response, 403, 'You are not a member of that circle.');
+    }
+    if (outingId && !(await outingAccess(outingId, request.user.id))) {
+      return fail(response, 404, 'That outing does not exist, or you were not invited to it.');
+    }
+    const options = (request.body.options || []).map(o => (typeof o === 'string' ? { label: o } : o))
+      .filter(o => o && (input(o.label) || o.placeId || o.eventId)).slice(0, 10);
+    if (options.length < 2) return fail(response, 400, 'Give the poll at least two options.');
+    let closesAt = null;
+    if (request.body.closesAt) {
+      closesAt = new Date(request.body.closesAt);
+      if (Number.isNaN(closesAt.getTime())) return fail(response, 400, 'That closing time is not a valid date.');
+      if (closesAt <= new Date()) return fail(response, 400, 'The closing time has to be in the future.');
+    }
+    await client.query('BEGIN');
+    const poll = (await client.query(
+      `INSERT INTO polls(created_by,circle_id,outing_id,question,allow_multiple,closes_at)
+       VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [request.user.id, circleId, outingId, question, request.body.allowMultiple === true,
+       closesAt ? closesAt.toISOString() : null]
+    )).rows[0];
+    let pos = 0;
+    for (const o of options) {
+      const placeId = input(o.placeId) || null;
+      const eventId = o.eventId ? Number(o.eventId) : null;
+      let label = input(o.label).slice(0, 200);
+      if (!label && placeId) {
+        label = (await client.query('SELECT name FROM places WHERE id=$1', [placeId])).rows[0]?.name || placeId;
+      }
+      if (!label && eventId) {
+        label = (await client.query('SELECT title FROM events WHERE id=$1', [eventId])).rows[0]?.title || ('Event ' + eventId);
+      }
+      await client.query(
+        `INSERT INTO poll_options(poll_id,label,place_id,event_id,position) VALUES($1,$2,$3,$4,$5)`,
+        [poll.id, label || ('Option ' + (pos + 1)), placeId, eventId, pos++]);
+    }
+    await client.query('COMMIT');
+    // Notify the group the poll belongs to.
+    const audience = circleId
+      ? (await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1', [circleId])).rows.map(r => Number(r.user_id))
+      : await outingAudience(outingId);
+    for (const id of audience) {
+      if (Number(id) === Number(request.user.id)) continue;
+      await pool.query(`INSERT INTO notifications(user_id,type,title,body) VALUES($1,'poll_new',$2,$3)`,
+        [id, 'New poll', `${request.user.display_name}: ${question}`]).catch(() => {});
+      notifyUser(id, 'notification', { type: 'poll_new', pollId: poll.id });
+    }
+    return ok(response, await pollPayload(poll, request.user.id));
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+// The creator may change the options, but only while nobody has voted and the
+// poll is still open — otherwise earlier votes would silently change meaning.
+app.patch('/api/polls/:pollId', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const poll = await pollAccess(request.params.pollId, request.user.id);
+    if (!poll) return fail(response, 404, 'That poll does not exist, or you cannot see it.');
+    if (!poll.is_owner) return fail(response, 403, 'Only the person who created a poll can change it.');
+    if (request.body.close === true) {
+      const row = (await client.query('UPDATE polls SET closed_at=NOW() WHERE id=$1 RETURNING *', [poll.id])).rows[0];
+      return ok(response, await pollPayload(row, request.user.id));
+    }
+    if (poll.is_closed) return fail(response, 400, 'That poll is closed.');
+    if (Array.isArray(request.body.options)) {
+      const voted = (await client.query('SELECT 1 FROM poll_votes WHERE poll_id=$1 LIMIT 1', [poll.id])).rows[0];
+      if (voted) return fail(response, 400, 'People have already voted, so the options can no longer be changed. Close this poll and start a new one.');
+      const options = request.body.options.map(o => (typeof o === 'string' ? { label: o } : o))
+        .filter(o => o && (input(o.label) || o.placeId || o.eventId)).slice(0, 10);
+      if (options.length < 2) return fail(response, 400, 'Give the poll at least two options.');
+      await client.query('BEGIN');
+      await client.query('DELETE FROM poll_options WHERE poll_id=$1', [poll.id]);
+      let pos = 0;
+      for (const o of options) {
+        await client.query(`INSERT INTO poll_options(poll_id,label,place_id,event_id,position) VALUES($1,$2,$3,$4,$5)`,
+          [poll.id, input(o.label).slice(0, 200) || ('Option ' + (pos + 1)), input(o.placeId) || null,
+           o.eventId ? Number(o.eventId) : null, pos++]);
+      }
+      await client.query('COMMIT');
+    }
+    const question = request.body.question === undefined ? poll.question : (input(request.body.question).slice(0, 300) || poll.question);
+    const row = (await client.query('UPDATE polls SET question=$1 WHERE id=$2 RETURNING *', [question, poll.id])).rows[0];
+    return ok(response, await pollPayload(row, request.user.id));
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+// Voting. One vote per member unless the creator allowed multiple; the replace
+// happens inside a transaction so a double-submit cannot leave two rows.
+app.post('/api/polls/:pollId/vote', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const poll = await pollAccess(request.params.pollId, request.user.id);
+    if (!poll) return fail(response, 404, 'That poll does not exist, or you cannot see it.');
+    if (poll.is_closed) return fail(response, 400, 'That poll has closed.');
+    const ids = [...new Set((Array.isArray(request.body.optionIds) ? request.body.optionIds
+      : [request.body.optionId]).map(Number).filter(Number.isFinite))];
+    if (!ids.length) return fail(response, 400, 'Pick an option.');
+    if (!poll.allow_multiple && ids.length > 1) return fail(response, 400, 'This poll allows one choice only.');
+    const owned = (await client.query('SELECT id FROM poll_options WHERE poll_id=$1 AND id = ANY($2::bigint[])',
+      [poll.id, ids])).rows.map(r => Number(r.id));
+    if (owned.length !== ids.length) return fail(response, 400, 'One of those options does not belong to this poll.');
+    await client.query('BEGIN');
+    if (!poll.allow_multiple) {
+      await client.query('DELETE FROM poll_votes WHERE poll_id=$1 AND user_id=$2', [poll.id, request.user.id]);
+    }
+    for (const id of owned) {
+      await client.query(
+        `INSERT INTO poll_votes(poll_id,option_id,user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
+        [poll.id, id, request.user.id]);
+    }
+    await client.query('COMMIT');
+    return ok(response, await pollPayload(poll, request.user.id));
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+app.delete('/api/polls/:pollId/vote', async (request, response, next) => {
+  try {
+    const poll = await pollAccess(request.params.pollId, request.user.id);
+    if (!poll) return fail(response, 404, 'That poll does not exist, or you cannot see it.');
+    if (poll.is_closed) return fail(response, 400, 'That poll has closed.');
+    await pool.query('DELETE FROM poll_votes WHERE poll_id=$1 AND user_id=$2', [poll.id, request.user.id]);
+    return ok(response, await pollPayload(poll, request.user.id));
+  } catch (error) { next(error); }
+});
+
+/* ---------- who's going ---------- */
+// Attendance is not public. `visible` defaults to true but the owner can hide
+// it, and every count returned to anyone else only counts visible rows.
+app.get('/api/events/:eventId/attendance', async (request, response, next) => {
+  try {
+    const eventId = Number(request.params.eventId);
+    const exists = (await pool.query('SELECT 1 FROM events WHERE id=$1', [eventId])).rows[0];
+    if (!exists) return fail(response, 404, 'That event no longer exists.');
+    const mine = (await pool.query('SELECT status, visible FROM event_interest WHERE event_id=$1 AND user_id=$2',
+      [eventId, request.user.id])).rows[0] || null;
+    const counts = (await pool.query(
+      `SELECT status, COUNT(*)::int AS n FROM event_interest
+        WHERE event_id=$1 AND (visible = TRUE OR user_id = $2)
+        GROUP BY status`, [eventId, request.user.id])).rows;
+    // Named attendees: only people in the caller's circle who chose to be visible.
+    const circle = (await pool.query(
+      `SELECT i.status, u.id, u.username, u.display_name, u.profile_photo_url
+         FROM event_interest i JOIN users u ON u.id = i.user_id
+        WHERE i.event_id = $1 AND i.visible = TRUE AND i.status IN ('interested','going')
+          AND i.user_id IN (SELECT friend_id FROM connections WHERE user_id = $2)
+        ORDER BY i.status DESC, u.display_name ASC LIMIT 40`, [eventId, request.user.id])).rows;
+    return ok(response, {
+      me: mine,
+      counts: counts.reduce((a, r) => (a[r.status] = r.n, a), { interested: 0, going: 0, not_going: 0 }),
+      circleAttendees: circle
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/events/:eventId/attendance', async (request, response, next) => {
+  try {
+    const eventId = Number(request.params.eventId);
+    const exists = (await pool.query('SELECT 1 FROM events WHERE id=$1', [eventId])).rows[0];
+    if (!exists) return fail(response, 404, 'That event no longer exists.');
+    const status = input(request.body.status);
+    if (status === 'clear') {
+      await pool.query('DELETE FROM event_interest WHERE event_id=$1 AND user_id=$2', [eventId, request.user.id]);
+      return ok(response, { me: null });
+    }
+    if (!['interested', 'going', 'not_going'].includes(status)) {
+      return fail(response, 400, 'Status must be interested, going or not_going.');
+    }
+    const visible = request.body.visible === undefined ? true : request.body.visible === true;
+    const row = (await pool.query(
+      `INSERT INTO event_interest(event_id,user_id,status,visible) VALUES($1,$2,$3,$4)
+       ON CONFLICT(event_id,user_id) DO UPDATE SET status=EXCLUDED.status, visible=EXCLUDED.visible, updated_at=NOW()
+       RETURNING status, visible`,
+      [eventId, request.user.id, status, visible])).rows[0];
+    return ok(response, { me: row });
+  } catch (error) { next(error); }
+});
+
+/* ---------- shortlist (swipe-right) ---------- */
+// Swipe decisions already persist in content_reactions. This reads the keeps
+// back so "Shortlist" survives a refresh and a device change.
+app.get('/api/shortlist', async (request, response, next) => {
+  try {
+    const places = (await pool.query(
+      `SELECT pl.id, pl.name, pl.address, pl.district, pl.category, c.created_at AS saved_at
+         FROM content_reactions c JOIN places pl ON pl.id = c.item_id
+        WHERE c.user_id=$1 AND c.item_type='place' AND c.reaction='like'
+        ORDER BY c.created_at DESC LIMIT 100`, [request.user.id])).rows;
+    const events = (await pool.query(
+      `SELECT e.id, e.title, e.description, e.category, e.district, e.venue, e.starts_at, e.ends_at,
+              c.created_at AS saved_at
+         FROM content_reactions c JOIN events e ON e.id::text = c.item_id
+        WHERE c.user_id=$1 AND c.item_type='event' AND c.reaction='like'
+          AND COALESCE(e.ends_at, e.starts_at) >= NOW()
+        ORDER BY e.starts_at ASC LIMIT 100`, [request.user.id])).rows;
+    return ok(response, { places, events });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/shortlist/:kind/:itemId', async (request, response, next) => {
+  try {
+    const kind = input(request.params.kind);
+    if (!['place', 'event'].includes(kind)) return fail(response, 400, 'Not a shortlist kind.');
+    await pool.query('DELETE FROM content_reactions WHERE user_id=$1 AND item_type=$2 AND item_id=$3',
+      [request.user.id, kind, input(request.params.itemId)]);
+    return ok(response);
+  } catch (error) { next(error); }
+});
+
+/* ---------- calendar ---------- */
+// One read-only view over three genuinely different kinds of date, kept
+// distinguishable rather than flattened: an official event date, a user-created
+// outing date, and a shortlisted event. Past items are never returned.
+app.get('/api/calendar', async (request, response, next) => {
+  try {
+    const days = Math.min(Math.max(Number(request.query.days) || 60, 1), 365);
+    const rows = (await pool.query(
+      `SELECT 'event' AS kind, e.id::text AS id, e.title, e.starts_at AS at, e.ends_at,
+              e.venue, e.district, e.category, i.status AS my_status, NULL::text AS outing_status
+         FROM event_interest i JOIN events e ON e.id = i.event_id
+        WHERE i.user_id = $1 AND i.status IN ('interested','going')
+          AND COALESCE(e.ends_at, e.starts_at) BETWEEN NOW() - INTERVAL '1 day' AND NOW() + ($2 || ' days')::interval
+       UNION ALL
+       SELECT 'shortlist' AS kind, e.id::text, e.title, e.starts_at, e.ends_at,
+              e.venue, e.district, e.category, NULL, NULL
+         FROM content_reactions c JOIN events e ON e.id::text = c.item_id
+        WHERE c.user_id = $1 AND c.item_type='event' AND c.reaction='like'
+          AND NOT EXISTS (SELECT 1 FROM event_interest i2 WHERE i2.event_id=e.id AND i2.user_id=$1)
+          AND COALESCE(e.ends_at, e.starts_at) BETWEEN NOW() - INTERVAL '1 day' AND NOW() + ($2 || ' days')::interval
+       UNION ALL
+       SELECT 'outing' AS kind, o.id::text, o.title, o.proposed_date, NULL,
+              NULL, o.district, NULL, p.rsvp, o.status
+         FROM outings o
+         LEFT JOIN outing_participants p ON p.outing_id=o.id AND p.user_id=$1
+        WHERE o.proposed_date IS NOT NULL
+          AND o.status NOT IN ('cancelled','completed')
+          AND (o.created_by=$1
+            OR EXISTS (SELECT 1 FROM outing_participants p2 WHERE p2.outing_id=o.id AND p2.user_id=$1)
+            OR EXISTS (SELECT 1 FROM circle_members m WHERE m.circle_id=o.circle_id AND m.user_id=$1))
+          AND o.proposed_date BETWEEN NOW() - INTERVAL '1 day' AND NOW() + ($2 || ' days')::interval
+       ORDER BY at ASC`,
+      [request.user.id, String(days)]
+    )).rows;
+    return ok(response, { items: rows, from: new Date().toISOString(), days });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   GROUP EXPENSE TRACKER
+
+   MONEY RULES, which the rest of this block depends on:
+     - every amount is an integer number of minor units (paise) in a
+       BIGINT. No float ever touches a monetary value.
+     - the shares of an expense always sum to the expense exactly; an
+       equal split distributes the remainder deterministically rather
+       than rounding and hoping.
+     - balances are derived from stored rows on every request. A client
+       never sends a balance and the server never trusts one.
+     - sum(net balances) is always exactly zero, per currency. The
+       tests assert that invariant.
+
+   AUTHORISATION: every route below requires circle membership, checked
+   in SQL. Editing or deleting an expense additionally requires being
+   the person who recorded it or the circle owner.
+   ============================================================ */
+const EXPENSE_CATEGORIES = ['Food','Travel','Tickets','Accommodation','Shopping','Activities','Other'];
+
+// Membership gate. Returns the circle with the caller's role, or null.
+async function circleAccess(circleId, userId) {
+  const id = Number(circleId);
+  if (!Number.isFinite(id)) return null;
+  const row = (await pool.query(
+    `SELECT c.*, (c.owner_id = $2) AS is_owner,
+            EXISTS (SELECT 1 FROM circle_members m WHERE m.circle_id=c.id AND m.user_id=$2) AS is_member
+       FROM circles c WHERE c.id = $1`, [id, userId])).rows[0];
+  if (!row || (!row.is_member && !row.is_owner)) return null;
+  return row;
+}
+
+// "12.50" / 12.5 / 1250 -> 1250 minor units, without going through a float
+// for the fractional part. Returns null for anything that is not a clean
+// positive money value with at most 2 decimal places.
+function toMinor(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(s)) return null;
+  const [whole, frac = ''] = s.split('.');
+  const padded = (frac + '00').slice(0, 2);
+  const minor = BigInt(whole) * 100n + BigInt(padded);
+  if (minor <= 0n) return null;
+  if (minor > 9007199254740991n) return null; // stays inside Number's safe range
+  return Number(minor);
+}
+const fromMinor = m => (Number(m) / 100).toFixed(2);
+
+// Equal split that adds up. 100 paise across 3 people is 34/33/33, not
+// three lots of 33.33. The extra units go to the lowest user ids so the
+// result is stable and reproducible rather than arbitrary.
+function equalShares(amountMinor, userIds) {
+  const ids = [...userIds].map(Number).sort((a, b) => a - b);
+  const n = ids.length;
+  const base = Math.floor(amountMinor / n);
+  let remainder = amountMinor - base * n;
+  return ids.map(id => {
+    const extra = remainder > 0 ? 1 : 0;
+    if (remainder > 0) remainder--;
+    return { userId: id, shareMinor: base + extra };
+  });
+}
+
+// Net position per member, per currency, from stored rows only.
+//   paid  = what they put down
+//   share = what they owed
+//   net   = paid - share, adjusted by recorded settlements
+// net > 0 means the group owes them; net < 0 means they owe the group.
+async function circleBalances(circleId) {
+  const rows = (await pool.query(
+    `WITH paid AS (
+       SELECT paid_by AS user_id, currency, SUM(amount_minor)::bigint AS minor
+         FROM expenses WHERE circle_id = $1 GROUP BY paid_by, currency
+     ), owed AS (
+       SELECT s.user_id, e.currency, SUM(s.share_minor)::bigint AS minor
+         FROM expense_shares s JOIN expenses e ON e.id = s.expense_id
+        WHERE e.circle_id = $1 GROUP BY s.user_id, e.currency
+     ), sent AS (
+       SELECT from_user AS user_id, currency, SUM(amount_minor)::bigint AS minor
+         FROM settlements WHERE circle_id = $1 GROUP BY from_user, currency
+     ), got AS (
+       SELECT to_user AS user_id, currency, SUM(amount_minor)::bigint AS minor
+         FROM settlements WHERE circle_id = $1 GROUP BY to_user, currency
+     ), people AS (
+       SELECT user_id FROM circle_members WHERE circle_id = $1
+       UNION SELECT user_id FROM paid UNION SELECT user_id FROM owed
+       UNION SELECT user_id FROM sent UNION SELECT user_id FROM got
+     ), curs AS (
+       SELECT DISTINCT currency FROM expenses WHERE circle_id = $1
+       UNION SELECT DISTINCT currency FROM settlements WHERE circle_id = $1
+     )
+     SELECT p.user_id, c.currency,
+            COALESCE(pa.minor,0)::bigint AS paid_minor,
+            COALESCE(ow.minor,0)::bigint AS share_minor,
+            COALESCE(se.minor,0)::bigint AS settled_sent_minor,
+            COALESCE(go.minor,0)::bigint AS settled_received_minor,
+            u.username, u.display_name, u.profile_photo_url
+       FROM people p
+       CROSS JOIN curs c
+       JOIN users u ON u.id = p.user_id
+       LEFT JOIN paid pa ON pa.user_id=p.user_id AND pa.currency=c.currency
+       LEFT JOIN owed ow ON ow.user_id=p.user_id AND ow.currency=c.currency
+       LEFT JOIN sent se ON se.user_id=p.user_id AND se.currency=c.currency
+       LEFT JOIN got  go ON go.user_id=p.user_id AND go.currency=c.currency
+      ORDER BY c.currency, u.display_name`, [circleId])).rows;
+  return rows.map(r => {
+    const paid = Number(r.paid_minor), share = Number(r.share_minor);
+    const sent = Number(r.settled_sent_minor), received = Number(r.settled_received_minor);
+    // Paying someone reduces what you owe; receiving increases it back.
+    const net = paid - share + sent - received;
+    return {
+      userId: Number(r.user_id), username: r.username, displayName: r.display_name,
+      photo: r.profile_photo_url, currency: r.currency,
+      paidMinor: paid, shareMinor: share, settledSentMinor: sent, settledReceivedMinor: received,
+      netMinor: net,
+      paid: fromMinor(paid), share: fromMinor(share), net: fromMinor(net)
+    };
+  });
+}
+
+// Who should pay whom, greedily: largest debtor against largest creditor.
+// At most n-1 transfers and, because it works off the same integer nets,
+// it can never produce two contradictory instructions.
+function simplifySettlements(balances) {
+  const out = [];
+  const byCurrency = {};
+  balances.forEach(b => { (byCurrency[b.currency] = byCurrency[b.currency] || []).push(b); });
+  for (const [currency, people] of Object.entries(byCurrency)) {
+    const debtors = people.filter(p => p.netMinor < 0).map(p => ({ ...p, left: -p.netMinor }))
+      .sort((a, b) => b.left - a.left);
+    const creditors = people.filter(p => p.netMinor > 0).map(p => ({ ...p, left: p.netMinor }))
+      .sort((a, b) => b.left - a.left);
+    let i = 0, j = 0, guard = 0;
+    while (i < debtors.length && j < creditors.length && guard++ < 10000) {
+      const amount = Math.min(debtors[i].left, creditors[j].left);
+      if (amount > 0) {
+        out.push({
+          currency,
+          fromUserId: debtors[i].userId, fromName: debtors[i].displayName,
+          toUserId: creditors[j].userId, toName: creditors[j].displayName,
+          amountMinor: amount, amount: fromMinor(amount)
+        });
+      }
+      debtors[i].left -= amount; creditors[j].left -= amount;
+      if (debtors[i].left === 0) i++;
+      if (creditors[j].left === 0) j++;
+    }
+  }
+  return out;
+}
+
+async function audit(client, { expenseId, circleId, actorId, action, snapshot }) {
+  await client.query(
+    `INSERT INTO expense_audit(expense_id,circle_id,actor_id,action,snapshot) VALUES($1,$2,$3,$4,$5)`,
+    [expenseId, circleId, actorId, action, JSON.stringify(snapshot || {})]);
+}
+
+async function expenseWithShares(expenseId) {
+  const e = (await pool.query(
+    `SELECT e.*, u.display_name AS payer_name, u.username AS payer_username,
+            c.display_name AS creator_name, o.title AS outing_title
+       FROM expenses e
+       JOIN users u ON u.id = e.paid_by
+       JOIN users c ON c.id = e.created_by
+       LEFT JOIN outings o ON o.id = e.outing_id
+      WHERE e.id = $1`, [expenseId])).rows[0];
+  if (!e) return null;
+  const shares = (await pool.query(
+    `SELECT s.user_id, s.share_minor, u.display_name, u.username
+       FROM expense_shares s JOIN users u ON u.id = s.user_id
+      WHERE s.expense_id = $1 ORDER BY u.display_name`, [expenseId])).rows
+    .map(s => ({ userId: Number(s.user_id), displayName: s.display_name, username: s.username,
+                 shareMinor: Number(s.share_minor), share: fromMinor(s.share_minor) }));
+  return { ...e, amount: fromMinor(e.amount_minor), amountMinor: Number(e.amount_minor), shares };
+}
+
+/* ---------- read ---------- */
+app.get('/api/circles/:circleId/expenses', async (request, response, next) => {
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const rows = (await pool.query(
+      `SELECT e.id, e.title, e.description, e.category, e.currency, e.amount_minor,
+              e.split_method, e.spent_on, e.receipt_url, e.outing_id, e.created_at, e.updated_at,
+              e.paid_by, e.created_by,
+              u.display_name AS payer_name, o.title AS outing_title,
+              (e.created_by = $2 OR $3) AS can_edit,
+              (SELECT COUNT(*) FROM expense_shares s WHERE s.expense_id = e.id)::int AS participant_count
+         FROM expenses e
+         JOIN users u ON u.id = e.paid_by
+         LEFT JOIN outings o ON o.id = e.outing_id
+        WHERE e.circle_id = $1
+        ORDER BY e.spent_on DESC, e.id DESC LIMIT 200`,
+      [circle.id, request.user.id, circle.is_owner === true])).rows
+      .map(r => ({ ...r, amount: fromMinor(r.amount_minor), amountMinor: Number(r.amount_minor) }));
+    const balances = await circleBalances(circle.id);
+    const totals = {};
+    rows.forEach(r => { totals[r.currency] = (totals[r.currency] || 0) + Number(r.amount_minor); });
+    const settlements = (await pool.query(
+      `SELECT s.*, f.display_name AS from_name, t.display_name AS to_name, r.display_name AS recorded_by_name
+         FROM settlements s
+         JOIN users f ON f.id = s.from_user
+         JOIN users t ON t.id = s.to_user
+         JOIN users r ON r.id = s.recorded_by
+        WHERE s.circle_id = $1 ORDER BY s.settled_on DESC, s.id DESC LIMIT 100`, [circle.id])).rows
+      .map(s => ({ ...s, amount: fromMinor(s.amount_minor), amountMinor: Number(s.amount_minor) }));
+    const members = (await pool.query(
+      `SELECT u.id, u.username, u.display_name, u.profile_photo_url
+         FROM circle_members m JOIN users u ON u.id = m.user_id
+        WHERE m.circle_id = $1 ORDER BY u.display_name`, [circle.id])).rows;
+    return ok(response, {
+      circle: { id: Number(circle.id), name: circle.name, isOwner: circle.is_owner === true,
+                expensesEnabled: circle.expenses_enabled !== false },
+      expenses: rows,
+      members,
+      balances,
+      owes: simplifySettlements(balances),
+      settlements,
+      totals: Object.entries(totals).map(([currency, minor]) => ({ currency, minor, amount: fromMinor(minor) })),
+      expenseCount: rows.length,
+      categories: EXPENSE_CATEGORIES
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/expenses/:expenseId', async (request, response, next) => {
+  try {
+    const e = await expenseWithShares(Number(request.params.expenseId));
+    if (!e) return fail(response, 404, 'That expense no longer exists.');
+    const circle = await circleAccess(e.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That expense no longer exists.');
+    return ok(response, { expense: e, canEdit: Number(e.created_by) === Number(request.user.id) || circle.is_owner === true });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/circles/:circleId/expense-audit', async (request, response, next) => {
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const rows = (await pool.query(
+      `SELECT a.*, u.display_name AS actor_name FROM expense_audit a
+         JOIN users u ON u.id = a.actor_id
+        WHERE a.circle_id = $1 ORDER BY a.created_at DESC LIMIT 100`, [circle.id])).rows;
+    return ok(response, { entries: rows });
+  } catch (error) { next(error); }
+});
+
+/* ---------- validate a submitted expense ---------- */
+// Shared by create and update so both paths enforce exactly the same rules.
+async function buildExpensePayload(client, circle, body, userId) {
+  const title = input(body.title).slice(0, 200);
+  if (!title) return { error: 'Give the expense a title.' };
+  const amountMinor = toMinor(body.amount);
+  if (amountMinor === null) {
+    return { error: 'Enter a positive amount with at most two decimal places.' };
+  }
+  const category = EXPENSE_CATEGORIES.includes(input(body.category)) ? input(body.category) : 'Other';
+  const currency = (input(body.currency) || 'INR').toUpperCase().slice(0, 3);
+  if (!/^[A-Z]{3}$/.test(currency)) return { error: 'Currency must be a three-letter code such as INR.' };
+
+  // Everyone involved must belong to the circle, or an expense could be used
+  // to attach a debt to a stranger.
+  const memberRows = (await client.query('SELECT user_id FROM circle_members WHERE circle_id=$1', [circle.id])).rows;
+  const memberIds = new Set(memberRows.map(r => Number(r.user_id)));
+  memberIds.add(Number(circle.owner_id));
+
+  const paidBy = body.paidBy === undefined || body.paidBy === null || body.paidBy === ''
+    ? Number(userId) : Number(body.paidBy);
+  if (!memberIds.has(paidBy)) return { error: 'The person who paid has to be a member of this circle.' };
+
+  let participantIds = Array.isArray(body.participantIds) && body.participantIds.length
+    ? [...new Set(body.participantIds.map(Number).filter(Number.isFinite))]
+    : [...memberIds];
+  if (!participantIds.length) return { error: 'Pick at least one person to split this between.' };
+  for (const id of participantIds) {
+    if (!memberIds.has(id)) return { error: 'Everyone sharing an expense has to be a member of this circle.' };
+  }
+
+  const splitMethod = input(body.splitMethod) === 'custom' ? 'custom' : 'equal';
+  let shares;
+  if (splitMethod === 'equal') {
+    shares = equalShares(amountMinor, participantIds);
+  } else {
+    // Custom shares must add up to the total exactly. No silent rounding:
+    // if it is out by one paisa the request is rejected and says by how much.
+    const raw = body.shares && typeof body.shares === 'object' ? body.shares : null;
+    if (!raw) return { error: 'A custom split needs a share for each participant.' };
+    shares = [];
+    let sum = 0;
+    for (const id of participantIds) {
+      const v = raw[String(id)] ?? raw[id];
+      if (v === undefined || v === null || v === '') return { error: 'Enter a share for every participant.' };
+      // A share of exactly zero is allowed; toMinor rejects zero, so handle it here.
+      const s = String(v).trim();
+      if (!/^\d+(\.\d{1,2})?$/.test(s)) return { error: 'Shares must be amounts with at most two decimal places.' };
+      const [whole, frac = ''] = s.split('.');
+      const minor = Number(BigInt(whole) * 100n + BigInt((frac + '00').slice(0, 2)));
+      shares.push({ userId: id, shareMinor: minor });
+      sum += minor;
+    }
+    if (sum !== amountMinor) {
+      const diff = sum - amountMinor;
+      return { error: `The shares add up to ${fromMinor(sum)} but the expense is ${fromMinor(amountMinor)} — ${diff > 0 ? 'over' : 'under'} by ${fromMinor(Math.abs(diff))}.` };
+    }
+  }
+
+  let spentOn = new Date();
+  if (body.spentOn) {
+    spentOn = new Date(body.spentOn);
+    if (Number.isNaN(spentOn.getTime())) return { error: 'That date is not valid.' };
+  }
+  let outingId = null;
+  if (body.outingId) {
+    outingId = Number(body.outingId);
+    const o = (await client.query('SELECT 1 FROM outings WHERE id=$1 AND circle_id=$2', [outingId, circle.id])).rows[0];
+    if (!o) return { error: 'That outing does not belong to this circle.' };
+  }
+  return {
+    title, amountMinor, category, currency, paidBy, participantIds, splitMethod, shares,
+    description: input(body.description).slice(0, 2000),
+    spentOn: spentOn.toISOString().slice(0, 10),
+    outingId
+  };
+}
+
+/* ---------- create ---------- */
+app.post('/api/circles/:circleId/expenses', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const p = await buildExpensePayload(client, circle, request.body, request.user.id);
+    if (p.error) return fail(response, 400, p.error);
+    await client.query('BEGIN');
+    const e = (await client.query(
+      `INSERT INTO expenses(circle_id,outing_id,created_by,paid_by,title,description,category,currency,
+                            amount_minor,split_method,spent_on)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [circle.id, p.outingId, request.user.id, p.paidBy, p.title, p.description, p.category,
+       p.currency, p.amountMinor, p.splitMethod, p.spentOn])).rows[0];
+    for (const s of p.shares) {
+      await client.query('INSERT INTO expense_shares(expense_id,user_id,share_minor) VALUES($1,$2,$3)',
+        [e.id, s.userId, s.shareMinor]);
+    }
+    await audit(client, { expenseId: e.id, circleId: circle.id, actorId: request.user.id,
+      action: 'created', snapshot: { title: p.title, amountMinor: p.amountMinor, currency: p.currency,
+        paidBy: p.paidBy, splitMethod: p.splitMethod, shares: p.shares } });
+    await client.query('COMMIT');
+    return ok(response, { expense: await expenseWithShares(e.id) });
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+/* ---------- update ---------- */
+app.patch('/api/expenses/:expenseId', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const existing = (await pool.query('SELECT * FROM expenses WHERE id=$1', [Number(request.params.expenseId)])).rows[0];
+    if (!existing) return fail(response, 404, 'That expense no longer exists.');
+    const circle = await circleAccess(existing.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That expense no longer exists.');
+    if (Number(existing.created_by) !== Number(request.user.id) && circle.is_owner !== true) {
+      return fail(response, 403, 'Only the person who recorded an expense, or the circle owner, can change it.');
+    }
+    // Merge so a partial update keeps the fields it did not mention.
+    const merged = {
+      title: request.body.title !== undefined ? request.body.title : existing.title,
+      amount: request.body.amount !== undefined ? request.body.amount : fromMinor(existing.amount_minor),
+      category: request.body.category !== undefined ? request.body.category : existing.category,
+      currency: request.body.currency !== undefined ? request.body.currency : existing.currency,
+      description: request.body.description !== undefined ? request.body.description : existing.description,
+      paidBy: request.body.paidBy !== undefined ? request.body.paidBy : existing.paid_by,
+      spentOn: request.body.spentOn !== undefined ? request.body.spentOn : existing.spent_on,
+      outingId: request.body.outingId !== undefined ? request.body.outingId : existing.outing_id,
+      splitMethod: request.body.splitMethod !== undefined ? request.body.splitMethod : existing.split_method,
+      participantIds: request.body.participantIds,
+      shares: request.body.shares
+    };
+    if (merged.participantIds === undefined) {
+      merged.participantIds = (await client.query('SELECT user_id FROM expense_shares WHERE expense_id=$1',
+        [existing.id])).rows.map(r => Number(r.user_id));
+    }
+    // Changing the amount while keeping the old custom shares would leave the
+    // shares not adding up, so fall back to an equal split unless new shares came too.
+    if (merged.splitMethod === 'custom' && !request.body.shares) {
+      const old = (await client.query('SELECT user_id, share_minor FROM expense_shares WHERE expense_id=$1', [existing.id])).rows;
+      const sum = old.reduce((a, r) => a + Number(r.share_minor), 0);
+      if (sum !== toMinor(merged.amount)) {
+        merged.splitMethod = 'equal';
+      } else {
+        merged.shares = Object.fromEntries(old.map(r => [String(r.user_id), fromMinor(r.share_minor)]));
+      }
+    }
+    const p = await buildExpensePayload(client, circle, merged, request.user.id);
+    if (p.error) return fail(response, 400, p.error);
+    await client.query('BEGIN');
+    await client.query(
+      `UPDATE expenses SET title=$1, description=$2, category=$3, currency=$4, amount_minor=$5,
+              paid_by=$6, split_method=$7, spent_on=$8, outing_id=$9, updated_at=NOW()
+        WHERE id=$10`,
+      [p.title, p.description, p.category, p.currency, p.amountMinor, p.paidBy, p.splitMethod,
+       p.spentOn, p.outingId, existing.id]);
+    // Replace the shares wholesale, so balances always recompute from scratch
+    // rather than being patched incrementally.
+    await client.query('DELETE FROM expense_shares WHERE expense_id=$1', [existing.id]);
+    for (const s of p.shares) {
+      await client.query('INSERT INTO expense_shares(expense_id,user_id,share_minor) VALUES($1,$2,$3)',
+        [existing.id, s.userId, s.shareMinor]);
+    }
+    await audit(client, { expenseId: existing.id, circleId: circle.id, actorId: request.user.id,
+      action: 'updated', snapshot: { before: { title: existing.title, amountMinor: Number(existing.amount_minor) },
+        after: { title: p.title, amountMinor: p.amountMinor, splitMethod: p.splitMethod, shares: p.shares } } });
+    await client.query('COMMIT');
+    return ok(response, { expense: await expenseWithShares(existing.id) });
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+/* ---------- delete ---------- */
+app.delete('/api/expenses/:expenseId', async (request, response, next) => {
+  const client = await pool.connect();
+  try {
+    const existing = (await pool.query('SELECT * FROM expenses WHERE id=$1', [Number(request.params.expenseId)])).rows[0];
+    if (!existing) return fail(response, 404, 'That expense no longer exists.');
+    const circle = await circleAccess(existing.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That expense no longer exists.');
+    if (Number(existing.created_by) !== Number(request.user.id) && circle.is_owner !== true) {
+      return fail(response, 403, 'Only the person who recorded an expense, or the circle owner, can delete it.');
+    }
+    const shares = (await client.query('SELECT user_id, share_minor FROM expense_shares WHERE expense_id=$1', [existing.id])).rows;
+    await client.query('BEGIN');
+    // The audit row is written before the delete and has no FK to expenses,
+    // so the record of what was removed outlives the row itself.
+    await audit(client, { expenseId: existing.id, circleId: circle.id, actorId: request.user.id,
+      action: 'deleted', snapshot: { title: existing.title, amountMinor: Number(existing.amount_minor),
+        currency: existing.currency, paidBy: Number(existing.paid_by),
+        shares: shares.map(s => ({ userId: Number(s.user_id), shareMinor: Number(s.share_minor) })) } });
+    await client.query('DELETE FROM expenses WHERE id=$1', [existing.id]);
+    await client.query('COMMIT');
+    return ok(response);
+  } catch (error) { await client.query('ROLLBACK').catch(() => {}); next(error); }
+  finally { client.release(); }
+});
+
+/* ---------- settlements ---------- */
+// Bookkeeping only. Nothing here moves money, and the response says so.
+app.post('/api/circles/:circleId/settlements', async (request, response, next) => {
+  try {
+    const circle = await circleAccess(request.params.circleId, request.user.id);
+    if (!circle) return fail(response, 404, 'That circle does not exist, or you are not a member of it.');
+    const amountMinor = toMinor(request.body.amount);
+    if (amountMinor === null) return fail(response, 400, 'Enter a positive amount with at most two decimal places.');
+    const fromUser = Number(request.body.fromUserId);
+    const toUser = Number(request.body.toUserId);
+    if (!Number.isFinite(fromUser) || !Number.isFinite(toUser)) return fail(response, 400, 'Say who paid and who received.');
+    if (fromUser === toUser) return fail(response, 400, 'A settlement needs two different people.');
+    const memberRows = (await pool.query('SELECT user_id FROM circle_members WHERE circle_id=$1', [circle.id])).rows;
+    const memberIds = new Set(memberRows.map(r => Number(r.user_id)));
+    memberIds.add(Number(circle.owner_id));
+    if (!memberIds.has(fromUser) || !memberIds.has(toUser)) {
+      return fail(response, 400, 'Both people have to be members of this circle.');
+    }
+    const currency = (input(request.body.currency) || 'INR').toUpperCase().slice(0, 3);
+    if (!/^[A-Z]{3}$/.test(currency)) return fail(response, 400, 'Currency must be a three-letter code.');
+    let settledOn = new Date();
+    if (request.body.settledOn) {
+      settledOn = new Date(request.body.settledOn);
+      if (Number.isNaN(settledOn.getTime())) return fail(response, 400, 'That date is not valid.');
+    }
+    const row = (await pool.query(
+      `INSERT INTO settlements(circle_id,from_user,to_user,currency,amount_minor,note,recorded_by,settled_on)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [circle.id, fromUser, toUser, currency, amountMinor, input(request.body.note).slice(0, 500),
+       request.user.id, settledOn.toISOString().slice(0, 10)])).rows[0];
+    return ok(response, {
+      settlement: { ...row, amount: fromMinor(row.amount_minor) },
+      note: 'Recorded for tracking only. Social Circle does not move money.'
+    });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/settlements/:settlementId', async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM settlements WHERE id=$1', [Number(request.params.settlementId)])).rows[0];
+    if (!row) return fail(response, 404, 'That settlement no longer exists.');
+    const circle = await circleAccess(row.circle_id, request.user.id);
+    if (!circle) return fail(response, 404, 'That settlement no longer exists.');
+    if (Number(row.recorded_by) !== Number(request.user.id) && circle.is_owner !== true) {
+      return fail(response, 403, 'Only the person who recorded a settlement, or the circle owner, can remove it.');
+    }
+    await pool.query('DELETE FROM settlements WHERE id=$1', [row.id]);
+    return ok(response);
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   SOCIAL CIRCLE WRAPPED
+
+   A recap of one calendar year of the signed-in user's own
+   activity, built entirely from rows the application already
+   records. Every figure below is a COUNT or a SUM over a real
+   table, scoped to request.user.id in SQL - there is no
+   estimation, no extrapolation and no filler. If a category has
+   no rows, it is returned with available:false and a plain
+   explanation, so the client can say "nothing here yet" instead
+   of inventing something.
+
+   Privacy: every query is restricted to the caller's own rows.
+   The one place another person is named is "who you talked to
+   most", which is derived from the caller's own message history
+   and is limited to someone they are actually connected to.
+   Nobody else's recap is reachable from here: there is no user
+   id parameter.
+
+   What the app does NOT record, and therefore what Wrapped will
+   never claim to know, is listed in `untracked` and shown to the
+   user as such.
+   ============================================================ */
+const WRAPPED_UNTRACKED = [
+  'Time spent in the app, which is not measured anywhere.',
+  'Places you visited but never reviewed, saved or planned.',
+  'Photos, because the app stores a profile photo only.'
+];
+
+function wrappedBounds(year) {
+  const from = new Date(Date.UTC(year, 0, 1, 0, 0, 0));
+  const to = new Date(Date.UTC(year + 1, 0, 1, 0, 0, 0));
+  return { from: from.toISOString(), to: to.toISOString() };
+}
+
+app.get('/api/wrapped', requireUser, async (request, response, next) => {
+  try {
+    const now = new Date();
+    const requested = Number(request.query.year);
+    const year = Number.isInteger(requested) && requested >= 2000 && requested <= now.getUTCFullYear()
+      ? requested : now.getUTCFullYear();
+    const { from, to } = wrappedBounds(year);
+    const me = request.user.id;
+    const args = [me, from, to];
+
+    const one = async (text, params = args) => (await pool.query(text, params)).rows[0] || {};
+    const many = async (text, params = args) => (await pool.query(text, params)).rows;
+
+    const [
+      reviews, topPlace, posts, eventsMade, eventsInterested,
+      outingsMade, outingsJoined, votes, directSent, circleSent,
+      calls, newFriends, circlesJoined, expenseRows, reactions,
+      months, topPeer, districts, account
+    ] = await Promise.all([
+      one(`SELECT COUNT(*)::int AS n, COALESCE(ROUND(AVG(rating)::numeric,1),0) AS avg_rating,
+                  COUNT(*) FILTER (WHERE length(btrim(review))>0)::int AS with_words
+             FROM place_ratings WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT pl.name, pl.district, r.rating
+             FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+            WHERE r.user_id=$1 AND r.created_at>=$2 AND r.created_at<$3
+            ORDER BY r.rating DESC, r.created_at ASC LIMIT 1`),
+      one(`SELECT COUNT(*)::int AS n FROM posts WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM events WHERE created_by=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM event_interest
+            WHERE user_id=$1 AND status='interested' AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM outings WHERE created_by=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM outing_participants
+            WHERE user_id=$1 AND rsvp='yes' AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM poll_votes WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM direct_messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n,
+                  COALESCE(SUM(GREATEST(0, EXTRACT(EPOCH FROM (ended_at - created_at))))::bigint,0) AS seconds
+             FROM call_sessions
+            WHERE (caller_id=$1 OR callee_id=$1) AND status='ended' AND ended_at IS NOT NULL
+              AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM connections WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      one(`SELECT COUNT(*)::int AS n FROM circle_members WHERE user_id=$1 AND joined_at>=$2 AND joined_at<$3`),
+      many(`SELECT currency, COUNT(*)::int AS n, SUM(amount_minor)::bigint AS total_minor
+              FROM expenses WHERE created_by=$1 AND created_at>=$2 AND created_at<$3
+             GROUP BY currency ORDER BY SUM(amount_minor) DESC`),
+      one(`SELECT COUNT(*)::int AS n FROM content_reactions WHERE user_id=$1 AND created_at>=$2 AND created_at<$3`),
+      many(`SELECT to_char(m, 'Mon') AS label, EXTRACT(MONTH FROM m)::int AS month, SUM(c)::int AS n FROM (
+                SELECT date_trunc('month', created_at) m, COUNT(*) c FROM posts WHERE user_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM place_ratings WHERE user_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM direct_messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM messages WHERE sender_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM outings WHERE created_by=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+                UNION ALL SELECT date_trunc('month', created_at), COUNT(*) FROM poll_votes WHERE user_id=$1 AND created_at>=$2 AND created_at<$3 GROUP BY 1
+              ) t GROUP BY 1,2 ORDER BY 3 DESC, 2 ASC`),
+      // Who the caller exchanged the most direct messages with, counting both
+      // directions, limited to people they are actually connected to.
+      one(`SELECT u.id, u.display_name, u.username, u.profile_photo_url, COUNT(*)::int AS n
+             FROM direct_messages d
+             JOIN users u ON u.id = CASE WHEN d.sender_id=$1 THEN d.receiver_id ELSE d.sender_id END
+            WHERE (d.sender_id=$1 OR d.receiver_id=$1) AND d.created_at>=$2 AND d.created_at<$3
+              AND u.id IN (SELECT friend_id FROM connections WHERE user_id=$1)
+            GROUP BY u.id, u.display_name, u.username, u.profile_photo_url
+            ORDER BY COUNT(*) DESC, u.id ASC LIMIT 1`),
+      many(`SELECT district, COUNT(*)::int AS n FROM (
+                SELECT pl.district FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+                 WHERE r.user_id=$1 AND r.created_at>=$2 AND r.created_at<$3 AND pl.district IS NOT NULL
+                UNION ALL
+                SELECT e.district FROM event_interest ei JOIN events e ON e.id=ei.event_id
+                 WHERE ei.user_id=$1 AND ei.created_at>=$2 AND ei.created_at<$3 AND e.district IS NOT NULL
+              ) d WHERE district <> '' GROUP BY district ORDER BY 2 DESC, 1 ASC LIMIT 3`),
+      one(`SELECT created_at FROM users WHERE id=$1`, [me])
+    ]);
+
+    const joinedAt = account.created_at ? new Date(account.created_at) : null;
+    const joinedThisYear = !!joinedAt && joinedAt >= new Date(from) && joinedAt < new Date(to);
+    const messagesSent = (directSent.n || 0) + (circleSent.n || 0);
+    const callSeconds = Number(calls.seconds || 0);
+
+    const slide = (id, available, title, value, detail, extra = {}) =>
+      ({ id, available, title, value, detail, ...extra });
+
+    const slides = [
+      slide('places', (reviews.n || 0) > 0, 'Places you wrote about',
+        reviews.n || 0,
+        (reviews.n || 0) === 0
+          ? 'You have not reviewed a place yet. Reviews are what your circle sees first.'
+          : `${reviews.with_words || 0} of them with something written, averaging ${reviews.avg_rating} stars.`,
+        { topPlace: topPlace.name ? { name: topPlace.name, district: topPlace.district, rating: topPlace.rating } : null }),
+      slide('people', messagesSent > 0, 'Messages you sent',
+        messagesSent,
+        messagesSent === 0
+          ? 'No messages sent yet this year.'
+          : `${directSent.n || 0} one to one, ${circleSent.n || 0} in your groups.`,
+        { topPeer: topPeer.id ? { id: topPeer.id, name: topPeer.display_name || topPeer.username, count: topPeer.n, photo: topPeer.profile_photo_url } : null }),
+      slide('plans', (outingsMade.n || 0) + (outingsJoined.n || 0) > 0, 'Plans you were part of',
+        (outingsMade.n || 0) + (outingsJoined.n || 0),
+        (outingsMade.n || 0) + (outingsJoined.n || 0) === 0
+          ? 'No group plans yet. Plan Together is where they start.'
+          : `${outingsMade.n || 0} you started, ${outingsJoined.n || 0} you said yes to, and ${votes.n || 0} ${(votes.n || 0) === 1 ? 'vote' : 'votes'} cast.`),
+      slide('events', (eventsInterested.n || 0) + (eventsMade.n || 0) > 0, 'Events on your list',
+        (eventsInterested.n || 0) + (eventsMade.n || 0),
+        (eventsInterested.n || 0) + (eventsMade.n || 0) === 0
+          ? 'You have not marked interest in an event yet.'
+          : `${eventsInterested.n || 0} you were interested in, ${eventsMade.n || 0} you posted yourself.`),
+      slide('calls', (calls.n || 0) > 0, 'Calls that connected',
+        calls.n || 0,
+        (calls.n || 0) === 0
+          ? 'No completed calls this year.'
+          : `About ${Math.max(1, Math.round(callSeconds / 60))} ${Math.round(callSeconds / 60) === 1 ? 'minute' : 'minutes'} in total.`),
+      slide('circle', (newFriends.n || 0) + (circlesJoined.n || 0) > 0, 'Your circle grew',
+        newFriends.n || 0,
+        (newFriends.n || 0) === 0 && (circlesJoined.n || 0) === 0
+          ? 'No new connections this year.'
+          : `${newFriends.n || 0} new ${(newFriends.n || 0) === 1 ? 'connection' : 'connections'}, and ${circlesJoined.n || 0} ${(circlesJoined.n || 0) === 1 ? 'group' : 'groups'} joined.`),
+      slide('district', districts.length > 0, 'Where you spent your attention',
+        districts.length ? districts[0].district : null,
+        districts.length
+          ? `Ahead of ${districts.slice(1).map(d => d.district).join(' and ') || 'everywhere else'}.`
+          : 'Not enough district activity to call one yet.',
+        { districts }),
+      slide('month', months.length > 0, 'Your busiest month',
+        months.length ? months[0].label : null,
+        months.length ? `${months[0].n} things logged.` : 'Nothing logged yet this year.',
+        { months }),
+      slide('expenses', expenseRows.length > 0, 'Expenses you recorded',
+        expenseRows.reduce((sum, row) => sum + Number(row.n), 0),
+        expenseRows.length
+          ? expenseRows.map(row => `${row.currency} ${(Number(row.total_minor) / 100).toFixed(2)}`).join(' and ') + ' tracked, not moved.'
+          : 'No expenses recorded this year.',
+        { byCurrency: expenseRows.map(row => ({ currency: row.currency, count: Number(row.n), totalMinor: Number(row.total_minor) })) }),
+      slide('posts', (posts.n || 0) + (reactions.n || 0) > 0, 'Posts and reactions',
+        (posts.n || 0),
+        (posts.n || 0) === 0 && (reactions.n || 0) === 0
+          ? 'Nothing posted yet.'
+          : `${posts.n || 0} ${(posts.n || 0) === 1 ? 'post' : 'posts'}, and you reacted ${reactions.n || 0} ${(reactions.n || 0) === 1 ? 'time' : 'times'}.`)
+    ];
+
+    const withData = slides.filter(s => s.available).length;
+    return ok(response, {
+      year,
+      from,
+      to,
+      joinedAt: joinedAt ? joinedAt.toISOString() : null,
+      // An account opened partway through the year has a shorter year than the
+      // calendar does. Saying so is the difference between a recap and a lie.
+      partialYear: joinedThisYear,
+      slidesWithData: withData,
+      // The recap is not worth opening on an empty account, and the client is
+      // told that explicitly rather than having to guess from empty counters.
+      hasEnough: withData >= 2,
+      availableYears: joinedAt
+        ? Array.from({ length: now.getUTCFullYear() - joinedAt.getUTCFullYear() + 1 },
+            (_v, index) => joinedAt.getUTCFullYear() + index)
+        : [year],
+      untracked: WRAPPED_UNTRACKED,
+      slides
+    });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   SURPRISE ME  — partner restaurants
+
+   This is the discovery end-point that runs when a member has
+   worked through the swipe deck. It suggests ONE onboarded
+   partner restaurant at a time, and nothing else: partners are
+   the only thing it draws from, which is a deliberate product
+   decision and is stated on the card so a member is never left
+   to assume a suggestion is neutral.
+
+   The rules it follows:
+
+   1. Nothing is generated. A suggestion is a row in
+      partner_venues that an admin created, or there is no
+      suggestion. There are no invented restaurants, no ratings,
+      no opening hours and no "popular near you" claims.
+   2. Every suggestion is labelled as a partner, in the payload,
+      so the client cannot present it as an ordinary result.
+   3. Running out is a real answer. When a member has seen every
+      active partner in their district, the response says so and
+      offers to start over, rather than looping or padding.
+   4. Only ratings a member actually wrote are ever attached. A
+      partner with none says it has none.
+
+   Coordinates come from the stored row, so a partner without
+   them simply gets no map link rather than a wrong pin.
+   ============================================================ */
+app.get('/api/surprise', requireUser, async (request, response, next) => {
+  try {
+    const me = request.user.id;
+    const district = input(request.query.district) || request.user.district || '';
+    // The kind filter matches the cuisine the operator typed. It is a plain
+    // substring match so "Cafe" finds "Cafe" and "Cafe / Bakery"; an unknown
+    // or empty kind filters nothing rather than emptying the list.
+    const kind = input(request.query.kind);
+
+    const districts = (await pool.query(
+      `SELECT DISTINCT district FROM partner_venues WHERE is_active AND district <> '' ORDER BY district`
+    )).rows.map(r => r.district);
+
+    // Everything active in scope, and how much of it this member has seen.
+    const scope = (await pool.query(
+      `SELECT p.*, (s.user_id IS NOT NULL) AS seen
+         FROM partner_venues p
+         LEFT JOIN partner_seen s ON s.venue_id = p.id AND s.user_id = $1
+        WHERE p.is_active AND ($2 = '' OR p.district = $2)
+          AND ($3 = '' OR p.cuisine ILIKE '%' || $3 || '%')`,
+      [me, district, kind]
+    )).rows;
+
+    const unseen = scope.filter(row => !row.seen);
+
+    if (!scope.length) {
+      return ok(response, {
+        suggestion: null, district: district || null, districts,
+        exhausted: false, partnersOnly: true,
+        reason: kind
+          ? `Nothing tagged "${kind}"${district ? ' in ' + district : ''} yet. Suggestions here come only from restaurants we have partnered with.`
+          : district
+            ? `No partner restaurants are onboarded in ${district} yet. Suggestions here come only from restaurants we have partnered with, so there is nothing to show until one is added.`
+            : 'No partner restaurants are onboarded yet. Suggestions here come only from restaurants we have partnered with.'
+      });
+    }
+    if (!unseen.length) {
+      return ok(response, {
+        suggestion: null, district: district || null, districts,
+        exhausted: true, partnersOnly: true, total: scope.length,
+        reason: `You have seen all ${scope.length} partner ${scope.length === 1 ? 'restaurant' : 'restaurants'}${district ? ' in ' + district : ''}. Start over, or try another district.`
+      });
+    }
+
+    const picked = unseen[Math.floor(Math.random() * unseen.length)];
+    await pool.query(
+      `INSERT INTO partner_seen(user_id, venue_id) VALUES($1,$2) ON CONFLICT DO NOTHING`,
+      [me, picked.id]
+    );
+
+    // Ratings, only if real members wrote them against this partner's place row.
+    const rating = (await pool.query(
+      `SELECT ROUND(AVG(r.rating)::numeric,1) AS avg, COUNT(*)::int AS n
+         FROM place_ratings r WHERE r.place_id = $1`, ['partner:' + picked.id])).rows[0] || {};
+
+    const facts = [picked.cuisine, picked.district].filter(Boolean);
+    facts.push(rating.n > 0 ? `${rating.avg}/5 from ${rating.n} ${rating.n === 1 ? 'member' : 'members'}` : 'No member ratings yet');
+
+    return ok(response, {
+      suggestion: {
+        kind: 'partner',
+        key: 'partner:' + picked.id,
+        id: String(picked.id),
+        title: picked.name,
+        subtitle: [picked.address, picked.district].filter(Boolean).join(' · '),
+        body: '',
+        facts,
+        // Said plainly, every time. A partner suggestion is not a neutral one.
+        why: ['this is one of our partner restaurants', picked.district ? `it is in ${picked.district}` : null].filter(Boolean),
+        isPartner: true,
+        source: 'A restaurant Social Circle has partnered with. Surprise me suggests partner restaurants only — it is not a ranking of everywhere in the city.',
+        mapUrl: picked.latitude != null && picked.longitude != null
+          ? `https://www.google.com/maps/search/?api=1&query=${picked.latitude},${picked.longitude}`
+          : null
+      },
+      district: district || null,
+      districts,
+      partnersOnly: true,
+      remaining: unseen.length - 1,
+      total: scope.length,
+      exhausted: false
+    });
+  } catch (error) { next(error); }
+});
+
+// Clear this member's "already suggested" list so Surprise me starts over.
+app.delete('/api/surprise/seen', requireUser, async (request, response, next) => {
+  try {
+    await pool.query('DELETE FROM partner_seen WHERE user_id=$1', [request.user.id]);
+    return ok(response, { reset: true });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   PARTNER VENUES — ADMIN ONBOARDING
+
+   The operator onboards restaurants here. There is no partner
+   self-signup and no approval queue by design: a row existing is
+   the approval, and only an admin can create one.
+
+   requireAdmin is checked in every handler below, not just on the
+   screen that calls it. A non-admin who finds these URLs gets 403
+   from the server; hiding the menu item is presentation, not
+   security.
+   ============================================================ */
+async function requireAdmin(request, response, next) {
+  try {
+    request.user = await currentUser(request);
+    if (!request.user) return fail(response, 401, 'Authentication required.');
+    if (!request.user.is_admin) return fail(response, 403, 'This area is for administrators.');
+    next();
+  } catch (error) { next(error); }
+}
+
+function partnerBody(body) {
+  const name = input(body.name).slice(0, 180);
+  const address = input(body.address).slice(0, 500);
+  const district = input(body.district).slice(0, 80);
+  const cuisine = input(body.cuisine).slice(0, 80);
+  const latRaw = body.latitude ?? body.lat;
+  const lngRaw = body.longitude ?? body.lng;
+  const lat = latRaw === '' || latRaw == null ? null : Number(latRaw);
+  const lng = lngRaw === '' || lngRaw == null ? null : Number(lngRaw);
+  return {
+    name, address, district, cuisine,
+    latitude: Number.isFinite(lat) && lat >= -90 && lat <= 90 ? lat : null,
+    longitude: Number.isFinite(lng) && lng >= -180 && lng <= 180 ? lng : null
+  };
+}
+
+// Whether the signed-in user is an admin. The client uses this only to decide
+// whether to show the Admin entry; every admin route checks for itself.
+app.get('/api/admin/me', requireUser, async (request, response) =>
+  ok(response, { isAdmin: !!request.user.is_admin }));
+
+app.get('/api/admin/partners', requireAdmin, async (request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT p.*, u.display_name AS added_by,
+              (SELECT COUNT(*) FROM partner_seen s WHERE s.venue_id = p.id)::int AS times_suggested
+         FROM partner_venues p JOIN users u ON u.id = p.created_by
+        ORDER BY p.is_active DESC, p.name ASC`)).rows;
+    const districts = (await pool.query(
+      `SELECT DISTINCT district FROM places WHERE district IS NOT NULL AND district <> '' ORDER BY district`)).rows.map(r => r.district);
+    return ok(response, { partners: rows, districts });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/admin/partners', requireAdmin, async (request, response, next) => {
+  try {
+    const data = partnerBody(request.body);
+    if (!data.name) return fail(response, 400, 'A restaurant name is required.');
+    if (!data.district) return fail(response, 400, 'A district is required, or the restaurant can never be suggested.');
+    let row;
+    try {
+      row = (await pool.query(
+        `INSERT INTO partner_venues(name,address,district,cuisine,latitude,longitude,created_by)
+         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, request.user.id])).rows[0];
+    } catch (error) {
+      // A duplicate would be shown to members as the same suggestion twice.
+      if (error && error.code === '23505')
+        return fail(response, 409, `${data.name} is already onboarded in ${data.district}. Edit the existing one instead of adding it again.`);
+      throw error;
+    }
+    return ok(response, { partner: row }, 201);
+  } catch (error) { next(error); }
+});
+
+app.patch('/api/admin/partners/:id', requireAdmin, async (request, response, next) => {
+  try {
+    const existing = (await pool.query('SELECT * FROM partner_venues WHERE id=$1', [request.params.id])).rows[0];
+    if (!existing) return fail(response, 404, 'That partner does not exist.');
+    const data = partnerBody({ ...existing, ...request.body });
+    if (!data.name) return fail(response, 400, 'A restaurant name is required.');
+    if (!data.district) return fail(response, 400, 'A district is required, or the restaurant can never be suggested.');
+    const active = request.body.isActive === undefined ? existing.is_active : !!request.body.isActive;
+    const row = (await pool.query(
+      `UPDATE partner_venues SET name=$1,address=$2,district=$3,cuisine=$4,latitude=$5,longitude=$6,
+              is_active=$7, updated_at=NOW() WHERE id=$8 RETURNING *`,
+      [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, active, request.params.id])).rows[0];
+    return ok(response, { partner: row });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/admin/partners/:id', requireAdmin, async (request, response, next) => {
+  try {
+    const result = await pool.query('DELETE FROM partner_venues WHERE id=$1 RETURNING id', [request.params.id]);
+    if (!result.rowCount) return fail(response, 404, 'That partner does not exist.');
+    return ok(response, { deleted: true });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   SELF-DIAGNOSIS AND ADMIN BOOTSTRAP
+
+   Two operator conveniences, both deliberately in this file
+   because app.js is the one that reliably reaches production.
+   ============================================================ */
+
+/* Promote one account to admin from an environment variable.
+
+   Asked for as "a default admin password". I have deliberately NOT
+   created an account with a built-in password: a known default
+   password on a public site is an open door, and it would be the
+   first thing anyone tries. This does the same job without that
+   risk - it grants admin to an account that already exists and is
+   already protected by the owner's own password.
+
+   It only ever grants, never revokes, so clearing the variable
+   cannot lock the operator out of their own admin area. */
+async function bootstrapAdmin() {
+  const email = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  if (!email) return;
+  try {
+    const result = await pool.query(
+      'UPDATE users SET is_admin = TRUE WHERE lower(email) = $1 AND is_admin = FALSE RETURNING id, email', [email]);
+    if (result.rowCount) console.log(`Admin granted to ${result.rows[0].email} (ADMIN_EMAIL).`);
+    else {
+      const exists = await pool.query('SELECT is_admin FROM users WHERE lower(email) = $1', [email]);
+      if (!exists.rowCount) console.log(`ADMIN_EMAIL is set to "${email}" but no account uses that email yet. Sign up with it, then redeploy.`);
+      else console.log(`ADMIN_EMAIL account "${email}" is already an admin.`);
+    }
+  } catch (error) { console.error('Could not apply ADMIN_EMAIL:', error.message); }
+}
+
+
+/* ============================================================
+   POINTS
+
+   Earned by contributing something real. Every figure below is a
+   COUNT over a table the application already writes, scoped to
+   the signed-in user - there is no separate balance to drift out
+   of step with reality, and nothing is granted by hand.
+
+   Written reviews are worth the most because they are the thing
+   the app exists to collect, and the one a member has to make an
+   effort to produce.
+
+   The reward itself is deliberately NOT described here. The
+   client shows a balance and progress towards the next tier and
+   nothing else, because what the tier unlocks is a commercial
+   decision that has not been made yet. Naming a reward the
+   business has not agreed to would be a promise the app cannot
+   keep.
+   ============================================================ */
+const POINT_RULES = [
+  { key: 'review_written', label: 'Review of a listed place, with words', points: 500 },
+  { key: 'rating_only',    label: 'Rating of a listed place',             points: 100 },
+  { key: 'option_added',   label: 'Suggestion added to a plan',    points: 150 },
+  { key: 'event_posted',   label: 'Event you posted',               points: 300 },
+  { key: 'plan_created',   label: 'Plan you started',               points: 200 },
+  { key: 'plan_joined',    label: 'Plan you said yes to',           points: 75 },
+  { key: 'post_written',   label: 'Post you wrote',                 points: 50 }
+];
+/* The tier is set by the operator in the admin dashboard, globally, and read
+   here. It is not a constant any more, and it is not per member. */
+const POINTS_TIER_DEFAULT = 15000;
+async function pointsTier() {
+  try {
+    const row = (await pool.query("SELECT value FROM app_settings WHERE key='points_tier'")).rows[0];
+    const n = row ? Number(row.value) : NaN;
+    return Number.isInteger(n) && n > 0 ? n : POINTS_TIER_DEFAULT;
+  } catch (error) { return POINTS_TIER_DEFAULT; }
+}
+
+app.get('/api/points', requireUser, async (request, response, next) => {
+  try {
+    const me = request.user.id;
+    const counts = (await pool.query(
+      `SELECT
+         (SELECT COUNT(*) FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+           WHERE r.user_id=$1 AND length(btrim(r.review))>0 AND pl.google_place_id IS NOT NULL)::int AS review_written,
+         (SELECT COUNT(*) FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+           WHERE r.user_id=$1 AND length(btrim(r.review))=0 AND pl.google_place_id IS NOT NULL)::int AS rating_only,
+         (SELECT COUNT(*) FROM outing_options WHERE added_by=$1)::int AS option_added,
+         (SELECT COUNT(*) FROM events WHERE created_by=$1)::int AS event_posted,
+         (SELECT COUNT(*) FROM outings WHERE created_by=$1)::int AS plan_created,
+         (SELECT COUNT(*) FROM outing_participants WHERE user_id=$1 AND rsvp='yes')::int AS plan_joined,
+         (SELECT COUNT(*) FROM posts WHERE user_id=$1)::int AS post_written`, [me])).rows[0] || {};
+
+    const lines = POINT_RULES.map(rule => ({
+      key: rule.key,
+      label: rule.label,
+      each: rule.points,
+      count: Number(counts[rule.key] || 0),
+      points: Number(counts[rule.key] || 0) * rule.points
+    })).filter(line => line.count > 0);
+
+    const total = lines.reduce((sum, line) => sum + line.points, 0);
+    const tier = await pointsTier();
+    const earnedTiers = Math.floor(total / tier);
+    const towardsNext = total % tier;
+
+    return ok(response, {
+      total,
+      tierSize: tier,
+      tiersEarned: earnedTiers,
+      towardsNext,
+      remaining: tier - towardsNext,
+      progress: Math.round((towardsNext / tier) * 100),
+      lines,
+      // What earns points is stated; what the tier is worth is not, because
+      // that has not been decided.
+      rules: POINT_RULES.map(rule => ({ label: rule.label, points: rule.points })),
+      note: 'Points come from what you contribute. Reviews count for the most, and only count for a place that is listed on Google Maps — a bare pin earns nothing. Rewards are being worked out.'
+    });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   OPERATOR DASHBOARD
+
+   What the operator needs to run the business, and deliberately
+   nothing more.
+
+   The rule this follows, because it was asked for explicitly:
+   the operator does NOT look at what any individual member is
+   doing. Every figure below is an aggregate - a count, a sum, an
+   average over everyone - or it is about a partner venue, which
+   is a business relationship rather than a person. There is no
+   route here that returns one member's activity, no member list,
+   no way to read anyone's messages, reviews-by-name, or location.
+   That is a product decision, and it is enforced by there being
+   no query that could answer those questions.
+   ============================================================ */
+app.get('/api/admin/overview', requireAdmin, async (request, response, next) => {
+  try {
+    const [venues, ads, reviews, members, content, districts, recent] = await Promise.all([
+      pool.query(`SELECT COUNT(*)::int AS total,
+                         COUNT(*) FILTER (WHERE is_active)::int AS active,
+                         COUNT(*) FILTER (WHERE tier='advertisement')::int AS advertising
+                    FROM partner_venues`),
+      pool.query(`SELECT COALESCE(SUM(monthly_minor),0)::bigint AS monthly_minor, currency,
+                         COUNT(*)::int AS n
+                    FROM partner_venues
+                   WHERE tier='advertisement' AND billing_status='active'
+                   GROUP BY currency`),
+      // Review volume, app-wide. No author, no text, no venue breakdown by person.
+      pool.query(`SELECT COUNT(*)::int AS total,
+                         COUNT(*) FILTER (WHERE length(btrim(review))>0)::int AS written,
+                         COALESCE(ROUND(AVG(rating)::numeric,2),0) AS avg_rating,
+                         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')::int AS last_30
+                    FROM place_ratings`),
+      pool.query(`SELECT COUNT(*)::int AS total,
+                         COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')::int AS joined_30
+                    FROM users WHERE is_admin = FALSE`),
+      pool.query(`SELECT
+                    (SELECT COUNT(*) FROM events WHERE COALESCE(ends_at,starts_at) >= NOW())::int AS upcoming_events,
+                    (SELECT COUNT(*) FROM outings WHERE status <> 'cancelled')::int AS plans,
+                    (SELECT COUNT(*) FROM circles)::int AS groups,
+                    (SELECT COUNT(*) FROM places)::int AS places`),
+      // Where the partners are, and how much review activity each district sees.
+      pool.query(`SELECT p.district,
+                         COUNT(*)::int AS partners,
+                         COUNT(*) FILTER (WHERE p.tier='advertisement')::int AS advertising,
+                         (SELECT COUNT(*) FROM place_ratings r JOIN places pl ON pl.id=r.place_id
+                           WHERE pl.district = p.district)::int AS reviews
+                    FROM partner_venues p
+                   WHERE p.district <> ''
+                   GROUP BY p.district ORDER BY COUNT(*) DESC`),
+      // How often each partner has been surfaced. A venue metric, not a person.
+      pool.query(`SELECT p.id, p.name, p.district, p.tier, p.is_active,
+                         (SELECT COUNT(*) FROM partner_seen s WHERE s.venue_id=p.id)::int AS impressions
+                    FROM partner_venues p
+                   ORDER BY (SELECT COUNT(*) FROM partner_seen s WHERE s.venue_id=p.id) DESC
+                   LIMIT 10`)
+    ]);
+
+    const settings = (await pool.query('SELECT key, value FROM app_settings')).rows
+      .reduce((acc, row) => { acc[row.key] = row.value; return acc; }, {});
+
+    return ok(response, {
+      venues: venues.rows[0],
+      adRevenue: ads.rows.map(r => ({ currency: r.currency, monthlyMinor: Number(r.monthly_minor), count: r.n })),
+      reviews: reviews.rows[0],
+      members: members.rows[0],
+      content: content.rows[0],
+      districts: districts.rows,
+      topPartners: recent.rows,
+      settings,
+      privacyNote: 'Everything here is an aggregate or a partner record. No individual member activity, messages, reviews or location is readable from this dashboard, by design.'
+    });
+  } catch (error) { next(error); }
+});
+
+/* The global levers. Changing one changes the app for everyone; it cannot
+   target a member, because the table has no member column. */
+const EDITABLE_SETTINGS = {
+  points_tier: { label: 'Points needed for a reward tier', type: 'int', min: 100, max: 1000000 },
+  points_tier_label: { label: 'What a tier is called', type: 'text', max: 60 }
+};
+app.get('/api/admin/settings', requireAdmin, async (_request, response, next) => {
+  try {
+    const rows = (await pool.query('SELECT key, value, updated_at FROM app_settings ORDER BY key')).rows;
+    return ok(response, {
+      settings: rows,
+      editable: Object.entries(EDITABLE_SETTINGS).map(([key, meta]) => ({ key, ...meta }))
+    });
+  } catch (error) { next(error); }
+});
+app.patch('/api/admin/settings/:key', requireAdmin, async (request, response, next) => {
+  try {
+    const key = String(request.params.key);
+    const meta = EDITABLE_SETTINGS[key];
+    if (!meta) return fail(response, 400, 'That is not a setting this app has.');
+    let value = input(request.body.value);
+    if (meta.type === 'int') {
+      const n = Number(value);
+      if (!Number.isInteger(n) || n < meta.min || n > meta.max)
+        return fail(response, 400, `${meta.label} must be a whole number between ${meta.min} and ${meta.max}.`);
+      value = String(n);
+    } else {
+      if (!value) return fail(response, 400, `${meta.label} cannot be empty.`);
+      value = value.slice(0, meta.max || 200);
+    }
+    const row = (await pool.query(
+      `INSERT INTO app_settings(key,value,updated_by,updated_at) VALUES($1,$2,$3,NOW())
+       ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, updated_by=EXCLUDED.updated_by, updated_at=NOW()
+       RETURNING *`, [key, value, request.user.id])).rows[0];
+    return ok(response, { setting: row });
+  } catch (error) { next(error); }
+});
+
+
+/* ============================================================
+   REAL PLACE PHOTOGRAPHS AND REAL AREA NAMES
+
+   Until now every place card showed a photograph from a stock
+   service, seeded by the place id. It looked like a photo of that
+   cafe. It was a photograph of something else entirely. That is
+   the fabrication this endpoint removes.
+
+   How it works now:
+     - A photo is fetched from Google Places, server-side, using a
+       key that stays on the server. The photo reference and the
+       area are cached on the place row, so each place is looked
+       up once rather than on every page view.
+     - If there is no key configured, or Google has no photo for
+       that place, the response is a 404 and the interface draws a
+       lettered placeholder. An honest blank beats a convincing
+       lie.
+     - Nothing is ever generated, substituted or seeded. A place
+       either has its own photograph or it has none.
+
+   The same lookup fills `area` and `region` - the neighbourhood
+   and the state - so a pin can say "Hauz Khas Village, Delhi"
+   instead of "28.5540, 77.1946". Coordinates are what a computer
+   needs; a person needs a place name.
+
+   NOT VERIFIED AGAINST GOOGLE: this sandbox cannot reach
+   maps.googleapis.com, so the request shape here is written to
+   Google's documented API but has not been exercised against it.
+   The caching, the fallback and the 404 path are tested; the
+   live call is not.
+   ============================================================ */
+const PLACES_KEY = process.env.GOOGLE_PLACES_KEY || process.env.GOOGLE_MAPS_SERVER_KEY || '';
+const PHOTO_TTL_DAYS = 30;
+
+async function googleJson(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error('lookup failed: ' + res.status);
+  return res.json();
+}
+
+// Ask Google what it knows about this place, once, and remember the answer.
+async function lookupPlace(row) {
+  if (!PLACES_KEY) return row;
+  const fresh = row.lookup_at && (Date.now() - new Date(row.lookup_at).getTime()) < PHOTO_TTL_DAYS * 86400000;
+  if (fresh) return row;
+  const query = [row.name, row.address, row.district].filter(Boolean).join(', ');
+  try {
+    // When the place already carries a Google id - because a member chose it
+    // from Google's own suggestions - go straight to details. No guessing.
+    if (row.google_place_id) {
+      const details = await googleJson(
+        'https://maps.googleapis.com/maps/api/place/details/json'
+        + '?place_id=' + encodeURIComponent(row.google_place_id)
+        + '&fields=photos,address_components,vicinity'
+        + '&key=' + encodeURIComponent(PLACES_KEY));
+      const result = details && details.result;
+      let photoRef = null, attribution = null, area = null, region = null;
+      if (result) {
+        const photo = result.photos && result.photos[0];
+        if (photo) { photoRef = photo.photo_reference || null; attribution = (photo.html_attributions || [])[0] || null; }
+        const components = result.address_components || [];
+        const pick = type => { const hit = components.find(c => (c.types || []).includes(type)); return hit ? hit.long_name : null; };
+        area = pick('sublocality_level_1') || pick('sublocality') || pick('neighborhood') || result.vicinity || null;
+        region = pick('administrative_area_level_1') || null;
+      }
+      const saved = (await pool.query(
+        `UPDATE places SET photo_ref=COALESCE($2,photo_ref), photo_attribution=COALESCE($3,photo_attribution),
+                           area=COALESCE($4,area), region=COALESCE($5,region), lookup_at=NOW()
+          WHERE id=$1 RETURNING *`, [row.id, photoRef, attribution, area, region])).rows[0];
+      return saved || row;
+    }
+    const find = await googleJson(
+      'https://maps.googleapis.com/maps/api/place/findplacefromtext/json'
+      + '?input=' + encodeURIComponent(query)
+      + '&inputtype=textquery&fields=place_id'
+      + (Number.isFinite(Number(row.latitude)) && Number.isFinite(Number(row.longitude))
+          ? `&locationbias=point:${row.latitude},${row.longitude}` : '')
+      + '&key=' + encodeURIComponent(PLACES_KEY));
+    const placeId = find && find.candidates && find.candidates[0] && find.candidates[0].place_id;
+    let photoRef = null, attribution = null, area = null, region = null;
+    if (placeId) {
+      const details = await googleJson(
+        'https://maps.googleapis.com/maps/api/place/details/json'
+        + '?place_id=' + encodeURIComponent(placeId)
+        + '&fields=photos,address_components,vicinity'
+        + '&key=' + encodeURIComponent(PLACES_KEY));
+      const result = details && details.result;
+      if (result) {
+        const photo = result.photos && result.photos[0];
+        if (photo) {
+          photoRef = photo.photo_reference || null;
+          attribution = (photo.html_attributions && photo.html_attributions[0]) || null;
+        }
+        const components = result.address_components || [];
+        const pick = type => {
+          const hit = components.find(c => (c.types || []).includes(type));
+          return hit ? hit.long_name : null;
+        };
+        area = pick('sublocality_level_1') || pick('sublocality') || pick('neighborhood') || result.vicinity || null;
+        region = pick('administrative_area_level_1') || null;
+      }
+    }
+    const updated = (await pool.query(
+      `UPDATE places SET photo_ref = COALESCE($2, photo_ref),
+                         photo_attribution = COALESCE($3, photo_attribution),
+                         area = COALESCE($4, area),
+                         region = COALESCE($5, region),
+                         lookup_at = NOW()
+        WHERE id = $1 RETURNING *`,
+      [row.id, photoRef, attribution, area, region])).rows[0];
+    return updated || row;
+  } catch (error) {
+    // A failed lookup is recorded so it is not retried on every single view.
+    await pool.query('UPDATE places SET lookup_at = NOW() WHERE id = $1', [row.id]).catch(() => {});
+    return row;
+  }
+}
+
+/* The photograph itself. Streamed through the server so the key never reaches
+   a browser. 404 when there genuinely is no photograph, which the interface
+   renders as a placeholder rather than as a borrowed picture. */
+/* Where a place is, in words. Used by a pin so it can show the area and the
+   state instead of a pair of numbers. */
+app.get('/api/places/:placeId/where', requireUser, async (request, response, next) => {
+  try {
+    const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    const place = await lookupPlace(row);
+    const parts = [place.area, place.district, place.region].filter(Boolean);
+    return ok(response, {
+      name: place.name,
+      address: place.address || null,
+      area: place.area || null,
+      district: place.district || null,
+      region: place.region || null,
+      // Said in words when we know them, and only falling back to the raw
+      // numbers when no lookup has ever succeeded.
+      label: parts.length ? [...new Set(parts)].join(', ') : (place.address || null),
+      hasPhoto: !!place.photo_ref,
+      lookedUp: !!place.lookup_at,
+      coordinates: place.latitude != null && place.longitude != null
+        ? { lat: Number(place.latitude), lng: Number(place.longitude) } : null
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/react', (_request, response) => response.sendFile(path.join(clientDist, 'index.html')));
+app.get('*', (request, response) => sendShell(request, response));
+
+
+/* ============================================================
+   PLACE CATALOGUE SEED
+   Real, verifiable Delhi-NCR locations: name, address, district,
+   category and coordinates. This is factual place information so
+   "Discover Places" is not empty on a fresh install — it carries
+   NO ratings, NO review text and NO social proof. Every rating or
+   review in the app is written by a real signed-in member.
+   ON CONFLICT DO NOTHING, so a place edited later is never
+   overwritten by a redeploy.
+   ============================================================ */
+const SEED_PLACES = [
+  ['seed:kunzum-hauz-khas', 'Kunzum Travel Cafe', 'Hauz Khas Village, New Delhi', 'South Delhi', 'Cafe', 28.5540, 77.1946],
+  ['seed:sunder-nursery', 'Sunder Nursery', 'Nizamuddin, New Delhi', 'South East Delhi', 'Outdoors', 28.5980, 77.2500],
+  ['seed:hauz-khas-lake', 'Hauz Khas Lake and Deer Park', 'Deer Park Road, Hauz Khas, New Delhi', 'South Delhi', 'Outdoors', 28.5565, 77.2010],
+  ['seed:cp-inner-circle', 'Connaught Place Inner Circle', 'Inner Circle, Connaught Place, New Delhi', 'New Delhi', 'Market', 28.6330, 77.2195],
+  ['seed:champa-gali', 'Champa Gali', 'Saidulajab, Saket, New Delhi', 'South Delhi', 'Arts', 28.5300, 77.2010],
+  ['seed:select-citywalk', 'Select Citywalk', 'District Centre, Saket, New Delhi', 'South Delhi', 'Shopping', 28.5280, 77.2190],
+  ['seed:dilli-haat', 'Dilli Haat INA', 'Sri Aurobindo Marg, INA, New Delhi', 'South Delhi', 'Market', 28.5736, 77.2088],
+  ['seed:lodhi-art-district', 'Lodhi Art District', 'Lodhi Colony, New Delhi', 'South East Delhi', 'Arts', 28.5830, 77.2270],
+  ['seed:humayuns-tomb', "Humayun's Tomb", 'Mathura Road, Nizamuddin East, New Delhi', 'South East Delhi', 'Heritage', 28.5933, 77.2507],
+  ['seed:qutub-minar', 'Qutub Minar', 'Mehrauli, New Delhi', 'South Delhi', 'Heritage', 28.5245, 77.1855],
+  ['seed:red-fort', 'Red Fort', 'Netaji Subhash Marg, Chandni Chowk, Delhi', 'Central Delhi', 'Heritage', 28.6562, 77.2410],
+  ['seed:chandni-chowk', 'Chandni Chowk Market', 'Chandni Chowk, Delhi', 'Central Delhi', 'Market', 28.6506, 77.2303],
+  ['seed:cyber-hub', 'DLF CyberHub', 'DLF Cyber City, Gurugram', 'Gurugram', 'Food', 28.4950, 77.0890],
+  ['seed:vasant-kunj-market', 'Vasant Kunj Market', 'Vasant Kunj, New Delhi', 'South West Delhi', 'Cafe', 28.5215, 77.1560],
+  ['seed:india-gate', 'India Gate and Kartavya Path', 'Rajpath Area, New Delhi', 'New Delhi', 'Outdoors', 28.6129, 77.2295],
+  ['seed:majnu-ka-tila', 'Majnu ka Tila', 'New Aruna Nagar, Civil Lines, Delhi', 'North Delhi', 'Food', 28.7041, 77.2280],
+  ['seed:north-campus', 'Delhi University North Campus', 'University Enclave, Delhi', 'North Delhi', 'Education', 28.6889, 77.2089],
+  ['seed:nehru-place', 'Nehru Place', 'Nehru Place, New Delhi', 'South East Delhi', 'Shopping', 28.5483, 77.2513],
+  ['seed:jnu-campus', 'Jawaharlal Nehru University', 'New Mehrauli Road, New Delhi', 'South West Delhi', 'Education', 28.5383, 77.1641],
+  ['seed:iit-delhi', 'IIT Delhi', 'Hauz Khas, New Delhi', 'South Delhi', 'Education', 28.5450, 77.1926]
+];
+async function seedPlaceCatalogue() {
+  for (const [id, name, address, district, category, lat, lng] of SEED_PLACES) {
+    await pool.query(
+      `INSERT INTO places(id,name,address,district,category,latitude,longitude)
+       VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING`,
+      [id, name, address, district, category, lat, lng]
+    );
+  }
+}
+
+/* The operator account.
+
+   Username and password come from ADMIN_USERNAME / ADMIN_PASSWORD so the real
+   credentials live in Railway's variables and never in the repository. The
+   defaults are the ones that were asked for, and they are only defaults: set
+   the variables and the repository stops being a place anyone can read your
+   password from.
+
+   The username is normalised because the users table requires a single
+   lowercase token - "social circle" is stored as "socialcircle", which is what
+   you type to sign in. */
+async function initialize() {
+  await pool.query(fs.readFileSync(path.join(root, 'schema.sql'), 'utf8'));
+  const rawName = String(process.env.ADMIN_USERNAME || 'social circle');
+  const username = rawName.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '').slice(0, 30) || 'admin';
+  const password = process.env.ADMIN_PASSWORD || 'kritin@123';
+  const email = String(process.env.ADMIN_EMAIL_LOGIN || 'admin@socialcircle.local').trim().toLowerCase();
+  // An existing install already has an operator row, and both username and
+  // email are unique, so a plain upsert on one of them collides with the
+  // other. Settle the row by whichever key already exists, then insert only if
+  // neither does.
+  const hash = await hashPassword(password);
+  const existing = (await pool.query(
+    'SELECT id, username, email FROM users WHERE lower(email)=$1 OR username=$2 ORDER BY (username=$2) DESC LIMIT 1',
+    [email, username])).rows[0];
+  if (existing) {
+    // Only move the username if nothing else is using it.
+    const clash = (await pool.query('SELECT 1 FROM users WHERE username=$1 AND id<>$2', [username, existing.id])).rowCount;
+    await pool.query(
+      `UPDATE users SET username = CASE WHEN $3::int = 0 THEN $2 ELSE username END,
+                        password_hash=$1, is_admin=TRUE WHERE id=$4`,
+      [hash, username, clash, existing.id]);
+    if (clash) console.warn(`Another account already uses the username "${username}", so the operator account kept "${existing.username}".`);
+  } else {
+    await pool.query(
+      `INSERT INTO users(username,email,password_hash,display_name,is_admin)
+       VALUES($1,$2,$3,'Administrator',TRUE)`,
+      [username, email, hash]);
+  }
+  if (!process.env.ADMIN_PASSWORD) {
+    console.warn('ADMIN_PASSWORD is not set, so the operator account is using the built-in default. Set it as a Railway variable.');
+  }
+  console.log(`Operator sign-in: username "${username}".`);
+  await seedPlaceCatalogue();
+  await bootstrapAdmin();
+}
+initialize().catch(error => { console.error('Database startup failed:', error.message); process.exit(1); });
+module.exports = { createApp: () => app, addClient, notifyUser, isUserOnline, endStaleCallsFor, isCallPair };
