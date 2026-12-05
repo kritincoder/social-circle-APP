@@ -2140,11 +2140,164 @@ html[data-theme="dark"] .navItem.createBtn:hover,
   .adTable th, .adTable td{ padding:11px 12px; }
 }
 
+
+/* ===================================================================
+   OPERATOR PAGE, CREATE FLOW, IMAGE PLACEHOLDERS
+=================================================================== */
+
+/* ---------- OPERATOR SIGN-IN: its own page ---------- */
+#adminGate{
+  position:fixed; inset:0; z-index:600;
+  display:flex; align-items:center; justify-content:center; padding:28px;
+  background:var(--paper);
+  opacity:0; transition:opacity .26s var(--ease);
+}
+#adminGate.on{ opacity:1; }
+#adminGate[hidden]{ display:none; }
+#adminGate::before{
+  content:''; position:absolute; inset:0; pointer-events:none;
+  background:radial-gradient(70% 50% at 50% 0%, color-mix(in srgb, var(--teal) 10%, transparent), transparent 70%);
+}
+.agInner{ position:relative; width:100%; max-width:400px; text-align:center; }
+.agBack{
+  position:absolute; top:-64px; left:0;
+  display:inline-flex; align-items:center; gap:8px;
+  border:none; background:none; color:var(--ink-soft);
+  font-size:13.5px; font-weight:600; font-family:inherit; cursor:pointer;
+  padding:8px 2px; min-height:36px;
+}
+.agBack:hover{ color:var(--ink); }
+.agBack svg{ width:16px; height:16px; }
+.agMark{
+  width:62px; height:62px; margin:0 auto 20px; border-radius:20px;
+  display:flex; align-items:center; justify-content:center;
+  background:var(--ink); color:var(--paper); box-shadow:var(--e3);
+}
+.agMark svg{ width:28px; height:28px; }
+#adminGate h1{ font-size:30px; font-weight:800; letter-spacing:-0.032em; }
+.agTag{ color:var(--ink-soft); font-size:14.5px; line-height:1.5; margin-top:9px; }
+.agCard{
+  margin-top:26px; text-align:left; padding:24px;
+  background:var(--card-bg); border:1px solid var(--line-soft);
+  border-radius:var(--r-2xl); box-shadow:var(--e4);
+}
+html[data-theme="dark"] .agCard{ box-shadow:inset 0 1px 0 rgba(255,255,255,.06), var(--e4); }
+.agSubmit{ width:100%; margin-top:8px; padding:14px; }
+.agError{
+  margin:0 0 13px; padding:11px 13px; border-radius:var(--r-sm);
+  font-size:13.5px; line-height:1.5; color:var(--coral-text);
+  background:color-mix(in srgb, var(--coral-fill) 10%, transparent);
+  border:1px solid color-mix(in srgb, var(--coral-fill) 30%, transparent);
+}
+.agError[hidden]{ display:none; }
+.agNote{ font-size:12.5px; color:var(--ink-faint); line-height:1.55; margin-top:14px; }
+
+/* ---------- CREATE: one thing at a time ---------- */
+.createSheet{ max-width:560px; }
+.createHead{ display:flex; align-items:flex-start; justify-content:space-between; gap:14px; margin-bottom:6px; }
+.createHead h3{ font-size:21px; font-weight:780; letter-spacing:-0.024em; }
+.createSubtitle{ font-size:14px; color:var(--ink-soft); margin-top:4px; line-height:1.45; }
+.createStep{ margin-top:22px; }
+.createStepHead{ display:flex; align-items:center; gap:11px; margin-bottom:13px; }
+.createStepNum{
+  width:26px; height:26px; flex:none; border-radius:50%;
+  display:flex; align-items:center; justify-content:center;
+  background:var(--ink); color:var(--paper); font-size:13px; font-weight:700;
+}
+.createStepHead h4{ font-size:16px; font-weight:700; letter-spacing:-0.018em; }
+/* Step 2 is visibly asleep until a place is chosen, instead of silently
+   accepting input that has nothing to attach to. */
+.createStep[aria-disabled="true"]{ opacity:.4; pointer-events:none; }
+.createStep.ready{ opacity:1; pointer-events:auto; }
+.createHint{ font-size:12.5px; color:var(--ink-soft); margin-top:8px; line-height:1.5; }
+.createHint[hidden]{ display:none; }
+.createFoot{ margin-top:14px; text-align:center; }
+.createOptional{ font-weight:500; color:var(--ink-faint); text-transform:none; letter-spacing:0; }
+.placePicker input{ width:100%; font-size:16px; padding:15px 16px; }
+.placePicker input[hidden]{ display:none; }
+.placeResults{
+  margin-top:10px; border:1px solid var(--line-soft); border-radius:var(--r-md);
+  overflow:hidden; background:var(--card-bg); box-shadow:var(--e2);
+}
+.placeResults[hidden]{ display:none; }
+.placeResult{
+  display:block; width:100%; text-align:left; border:none; background:none;
+  padding:13px 15px; cursor:pointer; font-family:inherit;
+  border-bottom:1px solid var(--line-soft);
+  transition:background .15s var(--ease);
+}
+.placeResult:last-child{ border-bottom:none; }
+.placeResult:hover{ background:var(--surface-sunken); }
+.placeResultName{ display:block; font-size:14.5px; font-weight:650; color:var(--ink); }
+.placeResultWhere{ display:block; font-size:12.5px; color:var(--ink-soft); margin-top:2px; }
+.chosenPlace{
+  display:flex; align-items:center; gap:14px; justify-content:space-between;
+  padding:15px 16px; border-radius:var(--r-md);
+  background:color-mix(in srgb, var(--teal) 7%, transparent);
+  border:1px solid color-mix(in srgb, var(--teal) 26%, transparent);
+}
+.chosenPlace[hidden]{ display:none; }
+.chosenPlaceName{ font-size:15px; font-weight:700; letter-spacing:-0.012em; }
+.chosenPlaceWhere{ font-size:12.5px; color:var(--ink-soft); margin-top:3px; }
+.createMapToggle{ margin-top:14px; }
+.createMapToggle summary{
+  cursor:pointer; font-size:13.5px; font-weight:600; color:var(--link);
+  padding:9px 2px; min-height:36px; display:flex; align-items:center;
+}
+.createMapToggle summary::-webkit-details-marker{ display:none; }
+.createMap{ height:200px; border-radius:var(--r-md); border:1px solid var(--line); overflow:hidden; margin-top:10px; }
+.starRow.big span{ cursor:pointer; padding:4px; }
+.starRow.big span svg{ width:30px; height:30px; }
+#postText{ width:100%; min-height:110px; margin-top:14px; font-size:15px; resize:vertical; }
+.createSubmit{ width:100%; margin-top:22px; padding:15px; font-size:15.5px; }
+.createSubmit:disabled{ opacity:.45; cursor:not-allowed; }
+
+/* ---------- IMAGE PLACEHOLDERS ----------
+   A place with no photograph used to leave an empty gradient, which reads as
+   "the image failed". It now draws a deliberate card: the place's initial on
+   a soft tint. When a real photograph loads it covers this completely. */
+.et-img, .placeHero, .sc-img, .st-img, .sheetPhoto{
+  position:relative;
+  background-color:var(--surface-sunken);
+  display:flex; align-items:center; justify-content:center;
+}
+.et-img::after, .sc-img::after, .st-img::after{
+  content:attr(data-letter);
+  font-size:26px; font-weight:800; letter-spacing:-0.03em;
+  color:color-mix(in srgb, var(--ink) 26%, transparent);
+}
+.placeHero::after{
+  content:attr(data-letter);
+  font-size:52px; font-weight:800; letter-spacing:-0.04em;
+  color:color-mix(in srgb, var(--ink) 22%, transparent);
+}
+.et-img.hasPhoto::after, .sc-img.hasPhoto::after,
+.st-img.hasPhoto::after, .placeHero.hasPhoto::after{ content:''; }
+
 </style>
 </head>
 <body>
 
 <!-- ================= AUTH GATE ================= -->
+<!-- OPERATOR SIGN-IN — a separate page, not a mode of the member card. -->
+<div id="adminGate" hidden>
+  <div class="agInner">
+    <button class="agBack" id="adminGateBack"><span data-icon="back"></span>Back to Social Circle</button>
+    <div class="agMark"><span data-icon="shield"></span></div>
+    <h1>Operator</h1>
+    <p class="agTag">Sign in to manage partners, advertising and the settings that apply to everyone.</p>
+    <div class="agCard">
+      <div class="formRow"><label for="agUser">Username</label>
+        <input id="agUser" type="text" autocomplete="username" placeholder="Operator username"></div>
+      <div class="formRow"><label for="agPass">Password</label>
+        <input id="agPass" type="password" autocomplete="current-password" placeholder="Password"></div>
+      <p class="agError" id="adminGateError" hidden></p>
+      <button class="pillBtn primary agSubmit" id="adminGateSubmit">Sign in</button>
+      <p class="agNote">This is the same authentication members use. It grants nothing by itself &mdash; every operator action is checked on the server.</p>
+    </div>
+  </div>
+</div>
+
 <div id="auth">
   <button class="iconBtn" id="authThemeBtn" title="Toggle theme"></button>
   <!-- Operator entrance. Signing in here goes through exactly the same
@@ -2161,7 +2314,6 @@ html[data-theme="dark"] .navItem.createBtn:hover,
       <button id="toLogin" class="active">Log in</button>
       <button id="toSignup">Sign up</button>
     </div>
-    <p class="authAdminNote" id="authAdminNote" hidden>Administrator sign-in. Use your admin account; everything else works the same.</p>
     <div id="authError" style="display:none; background:rgba(225,90,66,0.1); color:var(--coral); border:1px solid rgba(225,90,66,0.3); border-radius:10px; padding:10px 12px; font-size:12.5px; margin-bottom:12px;"></div>
     <form id="authForm">
       <div class="field" id="nameField" style="display:none;">
@@ -2595,21 +2747,49 @@ html[data-theme="dark"] .navItem.createBtn:hover,
 <div id="formOverlay"><div class="formSheet"><div class="formSheetHead"><div id="formSheetTitle"></div><button class="formSheetClose" id="formSheetClose" aria-label="Close">&times;</button></div><div id="formSheetBody"></div></div></div>
 <div id="createOverlay">
   <div class="createSheet">
-    <h3 style="font-size:18px;">Share an experience</h3>
-    <p class="screenSub" style="margin:4px 0 0;">A post says "I went here." The place page stays the same for everyone.</p>
-    <div class="createLabel">What happened</div>
-    <textarea id="postText" placeholder="What was it like?"></textarea>
-    <div class="createLabel">Place</div>
-    <input type="text" id="postPlaceSearch" placeholder="Search for the place near you…" autocomplete="off">
-    <p style="font-size:11.5px; color:var(--ink-soft); margin-top:6px;" id="postLocNote">Finding your location so results are nearby…</p>
-    <div class="createLabel">Or pin the exact spot on the map</div>
-    <div id="postPinMap" style="height:180px; border-radius:12px; border:1px solid var(--line); overflow:hidden;"></div>
-    <p style="font-size:11.5px; color:var(--ink-soft); margin-top:6px;" id="postPinNote">Tap the map to drop a pin — useful for a spot that isn't listed yet.</p>
-    <div class="createLabel">Rating</div>
-    <div class="starRow" id="postStars"></div>
-    <div class="createLabel">Tags</div>
-    <div id="postTags"></div>
-    <button class="pillBtn primary" id="postSubmit" style="width:100%; margin-top:16px; padding:12px;">Post experience</button>
+    <div class="createHead">
+      <div>
+        <h3>Write a review</h3>
+        <p class="createSubtitle">Pick the place, rate it, say what it was like.</p>
+      </div>
+      <button class="formSheetClose" id="createClose" aria-label="Close">&times;</button>
+    </div>
+
+    <!-- STEP 1 — the place. Nothing else is reachable until this is settled,
+         which is the single biggest reason the old form was hard: every field
+         was live at once and the place could end up as a pair of numbers. -->
+    <section class="createStep" id="createStep1">
+      <div class="createStepHead"><span class="createStepNum">1</span><h4>Which place?</h4></div>
+      <div class="placePicker">
+        <input type="text" id="postPlaceSearch" placeholder="Start typing a cafe, restaurant or park…" autocomplete="off">
+        <p class="createHint" id="postLocNote">Finding your location so suggestions are nearby…</p>
+        <div class="placeResults" id="placeResults" hidden></div>
+      </div>
+      <div class="chosenPlace" id="chosenPlace" hidden>
+        <div class="chosenPlaceMain">
+          <div class="chosenPlaceName" id="chosenPlaceName"></div>
+          <div class="chosenPlaceWhere" id="chosenPlaceWhere"></div>
+        </div>
+        <button class="pillBtn" id="changePlaceBtn">Change</button>
+      </div>
+      <details class="createMapToggle" id="createMapToggle">
+        <summary>Can't find it? Point at it on the map</summary>
+        <div id="postPinMap" class="createMap"></div>
+        <p class="createHint" id="postPinNote">Tap the map and we will look up what is there. Only places listed on Google Maps can be reviewed.</p>
+      </details>
+    </section>
+
+    <!-- STEP 2 — the review. Disabled until a real place is chosen. -->
+    <section class="createStep" id="createStep2" aria-disabled="true">
+      <div class="createStepHead"><span class="createStepNum">2</span><h4>How was it?</h4></div>
+      <div class="starRow big" id="postStars"></div>
+      <textarea id="postText" placeholder="What was it like? What should a friend know before going?"></textarea>
+      <div class="createLabel">Tags <span class="createOptional">optional</span></div>
+      <div id="postTags"></div>
+    </section>
+
+    <button class="pillBtn primary createSubmit" id="postSubmit" disabled>Pick a place first</button>
+    <p class="createHint createFoot">Only places listed on Google Maps can be reviewed, so your review always lands on a real place &mdash; and only those earn points.</p>
   </div>
 </div>
 
@@ -6034,16 +6214,12 @@ document.getElementById('backBtn').onclick=()=>document.getElementById('msgWrap'
   if(dist) dist.onchange=()=>loadSurprise(true);
   // The sign-in screen's Admin button. It marks the next sign-in as an
   // operator sign-in, so enterApp lands on the dashboard; it grants nothing.
-  on('authAdminBtn', ()=>{
-    adminSignInRequested = true;
-    const card = document.querySelector('.authCard');
-    if(card) card.classList.add('adminMode');
-    const note = document.getElementById('authAdminNote');
-    if(note) note.hidden = false;
-    const email = document.getElementById('fEmail');
-    if(email) email.focus();
-    toast('Sign in with your administrator account');
-  });
+  // Opens a separate operator page rather than annotating the member card.
+  on('authAdminBtn', openAdminGate);
+  on('adminGateSubmit', submitAdminGate);
+  const agPass = document.getElementById('agPass');
+  if(agPass) agPass.addEventListener('keydown', e=>{ if(e.key==='Enter') submitAdminGate(); });
+  on('adminGateBack', closeAdminGate);
   on('adAddBtn', ()=>openPartnerForm(null));
   on('adRefreshBtn', ()=>loadAdmin(true));
   // Swipe between Wrapped slides on touch devices.
@@ -6538,6 +6714,53 @@ function renderPoints(){
 ========================================================= */
 var adminIsAdmin = false;
 var adminSignInRequested = false;
+
+/* The operator entrance is its own page. It covers the member sign-in
+   entirely, so there is no doubt which door you came through, and it goes
+   through exactly the same authentication - it grants nothing on its own.
+   The server refuses every admin route to an account that is not an admin,
+   whichever page it signed in from. */
+function openAdminGate(){
+  adminSignInRequested = true;
+  const gate = document.getElementById('adminGate');
+  if(!gate) return;
+  gate.hidden = false;
+  requestAnimationFrame(()=>gate.classList.add('on'));
+  const err = document.getElementById('adminGateError');
+  if(err){ err.hidden = true; err.textContent=''; }
+  setTimeout(()=>{ const f=document.getElementById('agUser'); if(f) f.focus(); }, 120);
+}
+function closeAdminGate(){
+  adminSignInRequested = false;
+  const gate = document.getElementById('adminGate');
+  if(!gate) return;
+  gate.classList.remove('on');
+  setTimeout(()=>{ gate.hidden = true; }, 260);
+}
+async function submitAdminGate(){
+  const user = (document.getElementById('agUser').value || '').trim();
+  const pass = document.getElementById('agPass').value || '';
+  const err = document.getElementById('adminGateError');
+  const btn = document.getElementById('adminGateSubmit');
+  const show = m => { if(err){ err.hidden=false; err.textContent=m; } };
+  if(!user || !pass) return show('Enter the operator username and password.');
+  btn.disabled = true; btn.textContent = 'Signing in\u2026';
+  const r = await apiCallRaw('/api/auth/login', { method:'POST', body: JSON.stringify({ identifier:user, password:pass }) });
+  btn.disabled = false; btn.textContent = 'Sign in';
+  if(!(r.reachable && r.json && r.json.success))
+    return show((r.json && r.json.error && r.json.error.message) || 'Those details were not accepted.');
+  // Signed in. Whether this account may see the dashboard is the server's
+  // decision, asked for explicitly rather than assumed from the page used.
+  const who = await apiCallRaw('/api/admin/me', { method:'GET', fresh:true });
+  const isAdmin = !!(who.reachable && who.json && who.json.success && who.json.data.isAdmin);
+  if(!isAdmin){
+    await apiCallRaw('/api/auth/logout', { method:'POST' });
+    return show('That account is not an operator account.');
+  }
+  closeAdminGate();
+  enterApp(r.json.data.user);
+  setTimeout(()=>switchScreen('admin'), 400);
+}
 var adminPartners = [];
 var adminDistricts = [];
 
@@ -7799,9 +8022,15 @@ layoutCallControls();
 const createOverlay=document.getElementById('createOverlay');
 function buildPostForm(){
   const stars=document.getElementById('postStars'); stars.innerHTML='';
-  for(let i=1;i<=5;i++){ const s=document.createElement('span'); s.innerHTML=icon('star',22); s.dataset.v=i; if(i<=state.postRating) s.classList.add('on'); s.onclick=()=>{ state.postRating=i; buildPostForm(); }; stars.appendChild(s); }
+  for(let i=1;i<=5;i++){ const s=document.createElement('span'); s.innerHTML=icon('star',26); s.dataset.v=i; if(i<=state.postRating) s.classList.add('on'); s.onclick=()=>{ state.postRating=i; buildPostForm(); if(typeof updateCreateReady==='function') updateCreateReady(); }; stars.appendChild(s); }
   const tagsEl=document.getElementById('postTags'); tagsEl.innerHTML='';
   TAGS.forEach(t=>{ const b=document.createElement('button'); b.className='tagChip'+(state.postTags.has(t)?' on':''); b.textContent=t; b.onclick=()=>{ state.postTags.has(t)?state.postTags.delete(t):state.postTags.add(t); buildPostForm(); }; tagsEl.appendChild(b); });
+  const text=document.getElementById('postText');
+  if(text && !text.dataset.wired){ text.dataset.wired='1'; text.addEventListener('input', ()=>updateCreateReady()); }
+  const change=document.getElementById('changePlaceBtn');
+  if(change) change.onclick=clearChosenPlace;
+  const close=document.getElementById('createClose');
+  if(close) close.onclick=()=>createOverlay.classList.remove('show');
 }
 
 /* postChosenPlace is set either by selecting a search result, tapping the
@@ -7819,36 +8048,131 @@ function getUserLocation(){
     );
   });
 }
+/* A chosen place is always a REAL, Google-listed establishment.
+
+   Before, tapping the map named the spot from a reverse geocode, and when
+   that failed it fell back to "Pinned spot (28.5540, 77.1946)" - a place
+   whose name was a pair of coordinates, which is what was showing up on
+   reviews. A pin is no longer a place. Tapping the map now looks up what is
+   actually there and asks you to pick one of the listed results; if there is
+   nothing listed, it says so and nothing is chosen.
+
+   Everything downstream depends on this: a place id from Google is what
+   fetches the real photograph, and it is what makes a review worth points. */
 function setChosenPlace(place){
   postChosenPlace = place;
+  const box = document.getElementById('chosenPlace');
+  const results = document.getElementById('placeResults');
+  if(results){ results.hidden = true; results.innerHTML = ''; }
+  if(box){
+    box.hidden = false;
+    document.getElementById('chosenPlaceName').textContent = place.name;
+    document.getElementById('chosenPlaceWhere').textContent = place.address || place.district || '';
+  }
+  const search = document.getElementById('postPlaceSearch');
+  if(search){ search.value = place.name; search.hidden = true; }
+  const hint = document.getElementById('postLocNote');
+  if(hint) hint.hidden = true;
+  const toggle = document.getElementById('createMapToggle');
+  if(toggle) toggle.open = false;
   if(window._postPinMap){
     if(postPinMarker) postPinMarker.setMap(null);
-    postPinMarker = new google.maps.Marker({position:{lat:place.lat,lng:place.lng}, map:window._postPinMap});
-    window._postPinMap.panTo({lat:place.lat,lng:place.lng});
-    window._postPinMap.setZoom(15);
+    if(place.lat != null && place.lng != null){
+      postPinMarker = new google.maps.Marker({position:{lat:place.lat,lng:place.lng}, map:window._postPinMap});
+      window._postPinMap.panTo({lat:place.lat,lng:place.lng});
+      window._postPinMap.setZoom(16);
+    }
   }
-  document.getElementById('postPinNote').textContent = `Posting about "${place.name}".`;
+  updateCreateReady();
 }
+function clearChosenPlace(){
+  postChosenPlace = null;
+  const box = document.getElementById('chosenPlace');
+  if(box) box.hidden = true;
+  const search = document.getElementById('postPlaceSearch');
+  if(search){ search.hidden = false; search.value = ''; search.focus(); }
+  const hint = document.getElementById('postLocNote');
+  if(hint) hint.hidden = false;
+  if(postPinMarker){ postPinMarker.setMap(null); postPinMarker = null; }
+  updateCreateReady();
+}
+/* Step 2 and the submit button stay switched off until a real place is set,
+   so the form can never be half-filled against nothing. */
+function updateCreateReady(){
+  const step2 = document.getElementById('createStep2');
+  const submit = document.getElementById('postSubmit');
+  const ready = !!postChosenPlace;
+  if(step2){
+    step2.classList.toggle('ready', ready);
+    step2.setAttribute('aria-disabled', String(!ready));
+    step2.querySelectorAll('textarea, button, input').forEach(el=>{ el.disabled = !ready; });
+  }
+  if(submit){
+    const hasText = (document.getElementById('postText')?.value || '').trim().length > 0;
+    const hasRating = state.postRating > 0;
+    submit.disabled = !(ready && (hasText || hasRating));
+    submit.textContent = !ready ? 'Pick a place first'
+      : (!hasText && !hasRating) ? 'Add a rating or a few words'
+      : 'Post review';
+  }
+}
+
+/* Offer what Google actually lists at a point, and let the member choose. */
+function showPlaceChoices(list, emptyMessage){
+  const results = document.getElementById('placeResults');
+  if(!results) return;
+  if(!list.length){
+    results.hidden = false;
+    results.innerHTML = `<p class="createHint" style="padding:10px 2px;">${escHtml(emptyMessage)}</p>`;
+    return;
+  }
+  results.hidden = false;
+  results.innerHTML = list.map((p,i)=>`
+    <button class="placeResult" data-i="${i}">
+      <span class="placeResultName">${escHtml(p.name)}</span>
+      <span class="placeResultWhere">${escHtml(p.address || '')}</span>
+    </button>`).join('');
+  results.querySelectorAll('[data-i]').forEach(b=>{
+    b.onclick = ()=> setChosenPlace(list[Number(b.dataset.i)]);
+  });
+}
+
 async function initPostPinMap(){
   if(typeof google === 'undefined' || !google.maps) return;
   if(!postGeo) postGeo = await getUserLocation();
   const center = postGeo || {lat:28.58,lng:77.19};
-  document.getElementById('postLocNote').textContent = postGeo
-    ? 'Showing places near your current location.'
-    : "Couldn't get your location — showing Delhi. You can still search or pin a spot.";
+  const note = document.getElementById('postLocNote');
+  if(note) note.textContent = postGeo
+    ? 'Suggestions are from places near you.'
+    : "Couldn't get your location, so suggestions cover Delhi. Searching by name still works.";
   if(!window._postPinMap){
     const map = new google.maps.Map(document.getElementById('postPinMap'), {
-      center, zoom:14, disableDefaultUI:true, zoomControl:true,
+      center, zoom:15, disableDefaultUI:true, zoomControl:true,
       zoomControlOptions:{position:google.maps.ControlPosition.RIGHT_BOTTOM}
     });
     window._postPinMap = map;
     map.addListener('click', e=>{
       const lat=e.latLng.lat(), lng=e.latLng.lng();
-      const geocoder = new google.maps.Geocoder();
-      geocoder.geocode({location:{lat,lng}}, (results, status)=>{
-        const name = (status==='OK' && results[0]) ? results[0].formatted_address : `Pinned spot (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
-        setChosenPlace({id:null, name, lat, lng, color:'#1F98A9'});
-        document.getElementById('postPlaceSearch').value = name;
+      // What is actually HERE, according to Google. Never a coordinate name.
+      if(!google.maps.places){
+        showPlaceChoices([], 'Place lookup is unavailable right now. Search for the place by name instead.');
+        return;
+      }
+      const service = new google.maps.places.PlacesService(map);
+      service.nearbySearch({ location:{lat,lng}, radius:120, type:'establishment' }, (res, status)=>{
+        if(status !== google.maps.places.PlacesServiceStatus.OK || !res || !res.length){
+          showPlaceChoices([], 'Nothing listed on Google Maps at that point. Try tapping closer to the building, or search for it by name.');
+          return;
+        }
+        showPlaceChoices(res.slice(0,6).map(r=>({
+          id:null,
+          googlePlaceId: r.place_id,
+          name: r.name,
+          address: r.vicinity || '',
+          lat: r.geometry.location.lat(),
+          lng: r.geometry.location.lng(),
+          color:'#0B7384'
+        })), '');
       });
     });
   } else {
@@ -7856,15 +8180,25 @@ async function initPostPinMap(){
   }
   if(!postAutocomplete && google.maps.places){
     const input = document.getElementById('postPlaceSearch');
-    postAutocomplete = new google.maps.places.Autocomplete(input, {fields:['name','formatted_address','geometry']});
-    postAutocomplete.bindTo('bounds', window._postPinMap);
+    postAutocomplete = new google.maps.places.Autocomplete(input, {
+      fields:['place_id','name','formatted_address','geometry'],
+      types:['establishment']
+    });
+    if(window._postPinMap) postAutocomplete.bindTo('bounds', window._postPinMap);
     const circle = new google.maps.Circle({center, radius:20000});
     postAutocomplete.setBounds(circle.getBounds());
     postAutocomplete.addListener('place_changed', ()=>{
       const place = postAutocomplete.getPlace();
-      if(!place.geometry) return;
-      const lat=place.geometry.location.lat(), lng=place.geometry.location.lng();
-      setChosenPlace({id:null, name: place.name || place.formatted_address, lat, lng, color:'#1F98A9'});
+      if(!place || !place.place_id || !place.geometry) return;
+      setChosenPlace({
+        id:null,
+        googlePlaceId: place.place_id,
+        name: place.name || place.formatted_address,
+        address: place.formatted_address || '',
+        lat: place.geometry.location.lat(),
+        lng: place.geometry.location.lng(),
+        color:'#0B7384'
+      });
     });
   }
 }
@@ -7873,25 +8207,29 @@ function openCreate(placeId){
   postChosenPlace=null;
   if(postPinMarker){ postPinMarker.setMap(null); postPinMarker=null; }
   const searchInput=document.getElementById('postPlaceSearch');
+  const text=document.getElementById('postText'); if(text) text.value='';
+  state.postRating = 0; state.postTags = new Set();
+  buildPostForm();
+  clearChosenPlace();
   if(placeId){
     const p=places.find(x=>x.id===placeId);
-    if(p){ searchInput.value=p.name; postChosenPlace={id:p.id, name:p.name, lat:p.lat, lng:p.lng, color:p.color}; }
-  } else {
-    searchInput.value='';
-  }
-  document.getElementById('postPinNote').textContent = postChosenPlace ? `Posting about "${postChosenPlace.name}".` : 'Tap the map to drop a pin, or search above.';
+    if(p) setChosenPlace({id:p.id, googlePlaceId:p.google_place_id||null, name:p.name,
+                          address:p.address||'', lat:p.lat, lng:p.lng, color:p.color});
+  } else if(searchInput){ searchInput.value=''; }
+  updateCreateReady();
   createOverlay.classList.add('show');
   setTimeout(async()=>{
     await initPostPinMap();
     if(window._postPinMap) google.maps.event.trigger(window._postPinMap,'resize');
     if(postChosenPlace) setChosenPlace(postChosenPlace);
+    if(!postChosenPlace && searchInput) searchInput.focus();
   }, 60);
 }
 createOverlay.addEventListener('click', e=>{ if(e.target===createOverlay) createOverlay.classList.remove('show'); });
 document.getElementById('postSubmit').onclick=async ()=>{
   const text=document.getElementById('postText').value.trim();
-  if(!text){ toast('Say a little about what it was like first'); return; }
-  if(!postChosenPlace){ toast('Search for a place near you, or drop a pin on the map, first'); return; }
+  if(!text && !state.postRating){ toast('Give it a rating, or say a few words'); return; }
+  if(!postChosenPlace){ toast('Choose a place from the suggestions first'); return; }
   const p=postChosenPlace;
   const btn=document.getElementById('postSubmit');
 
@@ -7902,7 +8240,8 @@ document.getElementById('postSubmit').onclick=async ()=>{
     const r = await apiCallRaw('/api/posts', { method:'POST', body: JSON.stringify({
       content: text,
       rating: state.postRating,
-      place: { id: p.id || undefined, name: p.name, lat: p.lat, lng: p.lng }
+      place: { id: p.id || undefined, name: p.name, lat: p.lat, lng: p.lng,
+               address: p.address || undefined, googlePlaceId: p.googlePlaceId || undefined }
     }) });
     btn.disabled=false; btn.textContent='Post';
     if(r.reachable && r.json && r.json.success){
