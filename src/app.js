@@ -219,12 +219,37 @@ function sendShell(request, response) {
   if (request.method === 'HEAD') return response.end();
   return response.end(body);
 }
+/* The database driver has no directory to serve from, so uploads are read
+   back out of Postgres here. This is the read side of the fix for photographs
+   disappearing after every deploy. A key that is not in the table gets a
+   plain 404 — that is what a reference to a file lost in an older deploy now
+   looks like, rather than a broken server. */
+if (typeof storage.get === 'function') {
+  app.get(/^\/uploads\/(.+)$/, async (request, response, next) => {
+    try {
+      const key = decodeURIComponent(request.params[0] || '');
+      const blob = await storage.get(key);
+      if (!blob) {
+        response.setHeader('Cache-Control', 'public, max-age=300');
+        return fail(response, 404, 'That image is no longer stored.');
+      }
+      response.setHeader('Content-Type', blob.contentType);
+      response.setHeader('Content-Length', blob.buffer.length);
+      // The key carries random bytes, so a URL's content never changes.
+      response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      response.setHeader('X-Content-Type-Options', 'nosniff');
+      response.setHeader('Content-Disposition', 'inline');
+      response.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'");
+      if (request.method === 'HEAD') return response.end();
+      return response.end(blob.buffer);
+    } catch (error) { next(error); }
+  });
+}
 // Previously this was express.static(root), which served the whole project
-// directory — including src/*.js and schema.sql — to the public internet. The
-// page loads no local asset other than user uploads, so only the upload
-// directory is exposed, and it is served from wherever the driver put it (which
-// may be a mounted volume outside the project).
-app.use('/uploads', express.static(storage.root, {
+// directory to the public internet. With the local driver this serves the
+// upload directory only. With the database driver storage.root is null and
+// this block is skipped entirely.
+if (storage.root) app.use('/uploads', express.static(storage.root, {
   index: false,
   dotfiles: 'deny',
   // Uploads are user-supplied bytes; never let a browser sniff them into
@@ -258,6 +283,44 @@ async function hasConnection(userId, friendId) {
 // only reference a place row that already exists. This upserts the place first and
 // returns a valid place_id, so posting a brand-new pinned/searched spot never fails
 // the foreign key. Returns null when there is no place to attach (a placeless post).
+/* pg hands a DATE column back as a JavaScript Date, and String(aDate) is
+   "Thu Jan 01 2026 ...", so slicing the first ten characters of it gave
+   "Thu Jan 01" and every date comparison silently failed. This returns a real
+   YYYY-MM-DD for a Date or for a string that already is one. */
+function isoDay(value) {
+  if (!value) return null;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    const pad = n => String(n).padStart(2, '0');
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+  }
+  const text = String(value).trim();
+  const match = text.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  const parsed = new Date(text);
+  return Number.isNaN(parsed.getTime()) ? null : isoDay(parsed);
+}
+function today() { return isoDay(new Date()); }
+
+/* A name that is really a coordinate pair, in any of the shapes they have
+   arrived in: "28.5540, 77.1946", "geo:28.55400:77.19460",
+   "Pinned spot (28.5540, 77.1946)", "Lat 28.55 Lng 77.19". None of these tell
+   anyone where they have been, so none of them is allowed to be a name. */
+function looksLikeCoordinates(value) {
+  const text = String(value || '').trim();
+  if (!text) return false;
+  if (/^geo:/i.test(text)) return true;
+  const stripped = text
+    .replace(/^pinned\s+spot\s*/i, '')
+    .replace(/^(dropped\s+)?pin\s*/i, '')
+    .replace(/lat(itude)?[:\s]*/ig, '')
+    .replace(/l(ng|on|ongitude)?[:\s]*/ig, '')
+    .replace(/[()\[\],;°NSEW]/ig, ' ')
+    .trim();
+  // What remains must be two numbers and nothing else.
+  return /^[-+]?\d{1,3}(\.\d+)?\s+[-+]?\d{1,3}(\.\d+)?$/.test(stripped);
+}
+
 async function ensurePlace(place) {
   if (!place) return null;
   const lat = place.lat ?? place.latitude;
@@ -269,10 +332,56 @@ async function ensurePlace(place) {
   if (!id && !hasCoords && !input(place.name)) return null; // nothing usable
   if (!id) id = hasCoords ? `geo:${latNum.toFixed(5)}:${lngNum.toFixed(5)}` : `place:${crypto.randomBytes(6).toString('hex')}`;
   id = id.slice(0, 180);
-  const name = (input(place.name) || id).slice(0, 180);
+
   // A Google place id makes this a registered establishment rather than a bare
-  // pin: it is what earns points, and what lets us fetch a real photograph.
+  // pin: it is what earns points, what lets us fetch a real photograph, and
+  // the strongest way to tell that two posts mean the same place.
   const googleId = input(place.googlePlaceId || place.google_place_id).slice(0, 255) || null;
+
+  /* THIS LINE USED TO READ: const name = (input(place.name) || id) ...
+     The id of a pinned spot is `geo:28.55400:77.19460`, so a place that arrived
+     without a name was stored with its own coordinates as its name. That is
+     where "reviews are coming in coordinates" came from, and fixing the map-tap
+     handler in the page did not stop it, because anything that posts a place
+     without a name lands here. A place with no name is now refused outright. */
+  let name = input(place.name);
+  if (looksLikeCoordinates(name)) name = '';
+  if (!name) {
+    const error = new Error('A place needs a real name. Choose it from the list of nearby places rather than dropping a bare pin.');
+    error.statusCode = 400;
+    error.userFacing = true;
+    throw error;
+  }
+  name = name.slice(0, 180);
+
+  /* One real place must be ONE row. Before this, posting about a cafe that was
+     already in the catalogue created a second row with a new id, so the
+     ratings for that cafe were split across two map pins and neither showed
+     what the circle had actually said. Match an existing row first:
+       1. the same Google place id — the strongest identity there is;
+       2. failing that, the same name within about 150 metres.
+     Only when neither matches is a new row created. */
+  if (!input(place.id)) {
+    let existing = null;
+    if (googleId) {
+      existing = (await pool.query(
+        'SELECT id FROM places WHERE google_place_id = $1 LIMIT 1', [googleId])).rows[0];
+    }
+    if (!existing && hasCoords) {
+      existing = (await pool.query(
+        `SELECT id FROM places
+          WHERE lower(btrim(name)) = lower(btrim($1))
+            AND latitude IS NOT NULL AND longitude IS NOT NULL
+            AND abs(latitude - $2) < 0.0015 AND abs(longitude - $3) < 0.0015
+          LIMIT 1`, [name, latNum, lngNum])).rows[0];
+    }
+    if (!existing) {
+      existing = (await pool.query(
+        'SELECT id FROM places WHERE lower(btrim(name)) = lower(btrim($1)) AND district IS NOT DISTINCT FROM $2 LIMIT 1',
+        [name, input(place.district) || null])).rows[0];
+    }
+    if (existing) id = existing.id;
+  }
   await pool.query(
     `INSERT INTO places(id,name,address,latitude,longitude,district,category,google_place_id)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8)
@@ -310,7 +419,7 @@ app.get('/api/version', (_request, response) => {
       'schema.sql': digest('schema.sql')
     },
     storageDriver: storage.name,
-    uploadRoot: storage.root,
+    uploadRoot: storage.root || 'the database (survives a redeploy)',
     startedAt: STARTED_AT
   });
 });
@@ -352,7 +461,19 @@ app.get('/api/status', (_request, response) => {
       : `The interface on this server is not the current one. Missing: ${missing.join(', ')}. The whole interface is one HTML file — publishing src/app.js alone cannot make these appear.`,
     adminBootstrap: process.env.ADMIN_EMAIL
       ? `ADMIN_EMAIL is set to ${process.env.ADMIN_EMAIL}. That account is made an admin on every boot.`
-      : 'ADMIN_EMAIL is not set. Set it as a Railway variable to the email you sign in with, and that account becomes an admin on the next deploy — no SQL needed.'
+      : 'ADMIN_EMAIL is not set. Set it as a Railway variable to the email you sign in with, and that account becomes an admin on the next deploy — no SQL needed.',
+
+    /* The single most common cause of "images are not loading": photographs
+       written into the container's own filesystem, which the next deploy
+       destroys. It is stated here in plain words so a half-finished publish
+       is visible at a glance rather than discovered a week later. */
+    photographs: storage.name === 'database'
+      ? { safe: true, storedIn: 'the database', verdict: 'Photographs are stored in Postgres and survive every deploy.' }
+      : {
+          safe: false,
+          storedIn: storage.root || 'an unknown location',
+          verdict: `Photographs are being written to ${storage.root}, which is inside the container. Railway rebuilds the container on every deploy, so every photograph will be destroyed the next time you publish. Publish the current src/storage.js and src/app.js, or unset STORAGE_DRIVER, to store them in the database instead.`
+        }
   });
 });
 app.get('/api/health', (_request, response) => ok(response, { status: 'healthy' }));
@@ -380,14 +501,34 @@ app.get('/api/places/:placeId/photo', async (request, response, next) => {
   try {
     const row = (await pool.query('SELECT * FROM places WHERE id = $1', [request.params.placeId])).rows[0];
     if (!row) return fail(response, 404, 'No such place.');
+
+    /* A photograph taken by a member who actually went there beats one from
+       Google, and it is the only picture available when GOOGLE_PLACES_KEY is
+       not configured. Checked first for both reasons. */
+    const mine = (await pool.query(
+      'SELECT media_url FROM place_photos WHERE place_id=$1 ORDER BY created_at DESC LIMIT 1',
+      [request.params.placeId])).rows[0];
+    if (mine && typeof storage.get === 'function') {
+      const key = storage.keyFromUrl(mine.media_url);
+      const blob = key ? await storage.get(key) : null;
+      if (blob) {
+        response.setHeader('Content-Type', blob.contentType);
+        response.setHeader('Cache-Control', 'public, max-age=3600');
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+        response.setHeader('X-Photo-Source', 'member');
+        return response.end(blob.buffer);
+      }
+    }
+    if (mine && !storage.get) return response.redirect(302, mine.media_url);
+
     if (!PLACES_KEY) {
       response.setHeader('Cache-Control', 'public, max-age=3600');
-      return fail(response, 404, 'No photo service is configured, so this place has no photograph. Set GOOGLE_PLACES_KEY to enable real photos.');
+      return fail(response, 404, 'No member has added a photograph of this place yet, and no photo service is configured. Set GOOGLE_PLACES_KEY to also pull photographs from Google.');
     }
     const place = await lookupPlace(row);
     if (!place.photo_ref) {
       response.setHeader('Cache-Control', 'public, max-age=86400');
-      return fail(response, 404, 'Google has no photograph for this place.');
+      return fail(response, 404, 'Google has no photograph for this place, and no member has added one.');
     }
     const width = Math.min(Math.max(Number(request.query.w) || 640, 120), 1200);
     const upstream = await fetch(
@@ -464,7 +605,7 @@ app.post('/api/notifications/read', requireUser, async (request, response, next)
   } catch (error) { next(error); }
 });
 app.get('/api/feed', async (request, response, next) => { try { const feed = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p JOIN users u ON u.id=p.user_id LEFT JOIN places pl ON pl.id=p.place_id WHERE p.user_id=$1 OR p.user_id IN (SELECT friend_id FROM connections WHERE user_id=$1) ORDER BY p.created_at DESC LIMIT 50`, [request.user.id])).rows; return ok(response, { feed }); } catch (error) { next(error); } });
-app.post('/api/posts', async (request, response, next) => { try { const content = input(request.body.content); if (!content) return fail(response, 400, 'Post content is required.'); const place = request.body.place || (request.body.placeId ? { id: request.body.placeId, name: request.body.placeName, lat: request.body.lat, lng: request.body.lng } : null); let placeId = null; try { placeId = await ensurePlace(place); } catch (placeError) { console.warn('Place upsert failed; posting without a place:', placeError.message); placeId = null; } const post = (await pool.query('INSERT INTO posts(user_id,content,place_id) VALUES($1,$2,$3) RETURNING *', [request.user.id, content, placeId])).rows[0]; const rating = Number(request.body.rating); if (placeId && Number.isInteger(rating) && rating >= 1 && rating <= 5) { await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW()', [placeId, request.user.id, rating, content]).catch(ratingError => console.warn('Rating save skipped:', ratingError.message)); } const enriched = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p LEFT JOIN places pl ON pl.id=p.place_id JOIN users u ON u.id=p.user_id WHERE p.id=$1`, [post.id])).rows[0]; return ok(response, { post: enriched }, 201); } catch (error) { next(error); } });
+app.post('/api/posts', async (request, response, next) => { try { const content = input(request.body.content); if (!content) return fail(response, 400, 'Post content is required.'); const place = request.body.place || (request.body.placeId ? { id: request.body.placeId, name: request.body.placeName, lat: request.body.lat, lng: request.body.lng } : null); let placeId = null; try { placeId = await ensurePlace(place); } catch (placeError) { if (placeError.userFacing) return fail(response, placeError.statusCode || 400, placeError.message); /* The member picked a place; saving the post without it would quietly lose what they chose, and the review would belong to nothing. Better to say so. */ console.error('Place upsert failed:', placeError); return fail(response, 500, 'The place could not be saved, so the review was not posted. Nothing was lost — try again.'); } const post = (await pool.query('INSERT INTO posts(user_id,content,place_id) VALUES($1,$2,$3) RETURNING *', [request.user.id, content, placeId])).rows[0]; const rating = Number(request.body.rating); if (placeId && Number.isInteger(rating) && rating >= 1 && rating <= 5) { await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW()', [placeId, request.user.id, rating, content]).catch(ratingError => console.warn('Rating save skipped:', ratingError.message)); } const enriched = (await pool.query(`SELECT p.*, pl.name AS place_name, pl.latitude AS place_lat, pl.longitude AS place_lng, u.username, u.display_name, u.profile_photo_url FROM posts p LEFT JOIN places pl ON pl.id=p.place_id JOIN users u ON u.id=p.user_id WHERE p.id=$1`, [post.id])).rows[0]; return ok(response, { post: enriched }, 201); } catch (error) { next(error); } });
 app.post('/api/places/:placeId/rating', async (request, response, next) => { try { const rating = Number(request.body.rating); if (!Number.isInteger(rating) || rating < 1 || rating > 5) return fail(response, 400, 'Rating must be an integer from 1 to 5.'); const row = (await pool.query('INSERT INTO place_ratings(place_id,user_id,rating,review) VALUES($1,$2,$3,$4) ON CONFLICT(place_id,user_id) DO UPDATE SET rating=EXCLUDED.rating,review=EXCLUDED.review,updated_at=NOW() RETURNING *', [request.params.placeId, request.user.id, rating, input(request.body.review)])).rows[0]; return ok(response, { rating: row }); } catch (error) { next(error); } });
 app.post('/api/invite', async (request, response, next) => { try { const code = crypto.randomBytes(5).toString('hex'); await pool.query('INSERT INTO invites(code,user_id) VALUES($1,$2)', [code, request.user.id]); return ok(response, { code }, 201); } catch (error) { next(error); } });
 app.post('/api/reactions', async (request, response, next) => { try { const itemType = input(request.body.itemType); const itemId = input(request.body.itemId); const reaction = input(request.body.reaction); if (!['place', 'news', 'event'].includes(itemType) || !itemId || !['like', 'dislike'].includes(reaction)) return fail(response, 400, 'Invalid reaction.'); await pool.query('INSERT INTO content_reactions(user_id,item_type,item_id,reaction) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,item_type,item_id) DO UPDATE SET reaction=EXCLUDED.reaction', [request.user.id, itemType, itemId, reaction]); return ok(response); } catch (error) { next(error); } });
@@ -699,6 +840,40 @@ app.get('/api/reviews/circle', async (request, response, next) => {
 // Reviews for one place. Circle reviews first, then everyone else's, each
 // clearly flagged, so the client never has to guess which is which and an
 // outside rating is never shown as if a friend had written it.
+/* A member attaches a photograph of a place they have been to. This is what
+   makes places show real pictures with no Google key configured. The bytes go
+   through the same validator as every other upload: the file type is decided
+   by sniffing the content, never by the filename. */
+app.post('/api/places/:placeId/photo', uploadImage.single('photo'), async (request, response, next) => {
+  try {
+    if (!request.file) return fail(response, 400, 'Choose a photograph first.');
+    const place = (await pool.query('SELECT id FROM places WHERE id=$1', [request.params.placeId])).rows[0];
+    if (!place) return fail(response, 404, 'No such place.');
+    const put = await storage.put(request.file.buffer, { kind: 'image', ownerId: request.user.id, scope: 'places' });
+    if (put.error) return fail(response, 400, put.error);
+    const row = (await pool.query(
+      'INSERT INTO place_photos(place_id, user_id, media_url) VALUES ($1,$2,$3) RETURNING id, media_url, created_at',
+      [place.id, request.user.id, put.url])).rows[0];
+    return ok(response, { photo: row });
+  } catch (error) { next(error); }
+});
+
+/* Who photographed this place, so the credit is visible rather than the app
+   passing a member's picture off as its own. */
+app.get('/api/places/:placeId/photos', async (request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT p.id, p.media_url, p.created_at, u.display_name AS author_name, u.username AS author_username
+         FROM place_photos p JOIN users u ON u.id = p.user_id
+        WHERE p.place_id = $1 ORDER BY p.created_at DESC LIMIT 12`,
+      [request.params.placeId])).rows;
+    return ok(response, { photos: rows });
+  } catch (error) { next(error); }
+});
+
+/* Every rating is returned, not only the ones with words. A friend who gave
+   four stars and said nothing is still the answer to "who rated this and how
+   much", and the map pin needs exactly that. Circle members sort first. */
 app.get('/api/places/:placeId/reviews', async (request, response, next) => {
   try {
     const rows = (await pool.query(
@@ -709,7 +884,7 @@ app.get('/api/places/:placeId/reviews', async (request, response, next) => {
               (u.id = $1) AS is_me
          FROM place_ratings r
          JOIN users u ON u.id = r.user_id
-        WHERE r.place_id = $2 AND length(btrim(r.review)) > 0
+        WHERE r.place_id = $2
         ORDER BY (r.user_id IN ${CIRCLE_SQL}) DESC, r.created_at DESC
         LIMIT 60`,
       [request.user.id, request.params.placeId]
@@ -879,6 +1054,79 @@ app.get('/api/discover', async (request, response, next) => {
       [request.user.id, district]
     )).rows;
     return ok(response, { places, events, district: district || null });
+  } catch (error) { next(error); }
+});
+
+/* ============================================================
+   THE MAP
+   The map used to be drawn from a fixed list written into the page, so a
+   place a friend had actually reviewed never appeared as a pin, and the pins
+   that did appear had nothing to do with what the circle had been to. This
+   returns the real places table, every pin carrying what the member's own
+   circle said about it.
+
+   Unlike /api/discover this hides nothing: a place swiped away in the deck is
+   still a place on the map. A map that quietly left pins out would be worse
+   than no map.
+   ============================================================ */
+app.get('/api/map', async (request, response, next) => {
+  try {
+    const district = input(request.query.district) || '';
+    const rows = (await pool.query(
+      `SELECT pl.id, pl.name, pl.address, pl.district, pl.category,
+              pl.latitude, pl.longitude, pl.google_place_id,
+              (pl.photo_ref IS NOT NULL
+                OR EXISTS (SELECT 1 FROM place_photos ph WHERE ph.place_id = pl.id)) AS has_photo,
+              COUNT(r.id)::int AS total_reviews,
+              COUNT(r.id) FILTER (WHERE r.user_id IN ${CIRCLE_SQL})::int AS circle_reviews,
+              COUNT(r.id) FILTER (WHERE r.user_id = $1)::int AS my_reviews,
+              ROUND(AVG(r.rating)::numeric, 1) AS avg_rating,
+              ROUND(AVG(r.rating) FILTER (WHERE r.user_id IN ${CIRCLE_SQL})::numeric, 1) AS circle_rating,
+              COALESCE(
+                (SELECT array_agg(DISTINCT COALESCE(u.display_name, u.username))
+                   FROM place_ratings r2 JOIN users u ON u.id = r2.user_id
+                  WHERE r2.place_id = pl.id AND r2.user_id IN ${CIRCLE_SQL} AND r2.user_id <> $1),
+                ARRAY[]::text[]) AS circle_names
+         FROM places pl
+         LEFT JOIN place_ratings r ON r.place_id = pl.id
+        WHERE pl.latitude IS NOT NULL AND pl.longitude IS NOT NULL
+          AND ($2 = '' OR pl.district = $2)
+        GROUP BY pl.id
+        ORDER BY COUNT(r.id) FILTER (WHERE r.user_id IN ${CIRCLE_SQL}) DESC, pl.name ASC
+        LIMIT 500`,
+      [request.user.id, district]
+    )).rows;
+
+    const places = rows.map(row => ({
+      ...row,
+      latitude: Number(row.latitude),
+      longitude: Number(row.longitude),
+      // What this pin is to this member, which is what decides how it is drawn.
+      pin: row.my_reviews > 0 ? 'mine' : (row.circle_reviews > 0 ? 'circle' : 'catalogue')
+    }));
+
+    const events = (await pool.query(
+      `SELECT e.id, e.title, e.description, e.category, e.district, e.venue,
+              e.starts_at, e.latitude, e.longitude,
+              (SELECT COUNT(*) FROM event_interest i WHERE i.event_id = e.id
+                AND i.user_id IN ${CIRCLE_SQL} AND i.user_id <> $1)::int AS circle_interest
+         FROM events e
+        WHERE e.latitude IS NOT NULL AND e.longitude IS NOT NULL
+          AND COALESCE(e.ends_at, e.starts_at) >= NOW()
+          AND ($2 = '' OR e.district = $2)
+        ORDER BY e.starts_at ASC LIMIT 200`,
+      [request.user.id, district]
+    )).rows;
+
+    const circleCount = places.filter(p => p.pin === 'circle').length;
+    const mineCount = places.filter(p => p.pin === 'mine').length;
+    return ok(response, {
+      places, events, district: district || null,
+      counts: { total: places.length, circle: circleCount, mine: mineCount },
+      note: circleCount || mineCount
+        ? null
+        : 'No one in your circle has rated a place with a location yet. Rate somewhere, or connect with someone who has, and their pins appear here.'
+    });
   } catch (error) { next(error); }
 });
 
@@ -2285,7 +2533,25 @@ app.get('/api/surprise', requireUser, async (request, response, next) => {
       });
     }
 
-    const picked = unseen[Math.floor(Math.random() * unseen.length)];
+    /* An advertised partner is shown more often, which is what the operator is
+       selling. The weight is 1..10 and only counts while the advertisement is
+       actually running; outside its dates, or with the advertisement switched
+       off, the partner is still suggested, just at ordinary weight. Nothing is
+       ever shown that is not a real onboarded partner. */
+    const now = today();
+    const running = row => row.ad_active
+      && (!isoDay(row.ad_starts_on) || isoDay(row.ad_starts_on) <= now)
+      && (!isoDay(row.ad_ends_on)   || isoDay(row.ad_ends_on)   >= now);
+    const weightOf = row => running(row) ? Math.max(1, Math.min(10, Number(row.ad_weight) || 1)) : 1;
+    const totalWeight = unseen.reduce((sum, row) => sum + weightOf(row), 0);
+    let ticket = Math.random() * totalWeight;
+    let picked = unseen[unseen.length - 1];
+    for (const row of unseen) { ticket -= weightOf(row); if (ticket <= 0) { picked = row; break; } }
+    // Aggregate only. Who saw it is deliberately not recorded anywhere.
+    if (running(picked)) {
+      await pool.query('UPDATE partner_venues SET ad_impressions = ad_impressions + 1 WHERE id=$1', [picked.id])
+        .catch(error => console.warn('Impression count skipped:', error.message));
+    }
     await pool.query(
       `INSERT INTO partner_seen(user_id, venue_id) VALUES($1,$2) ON CONFLICT DO NOTHING`,
       [me, picked.id]
@@ -2424,6 +2690,155 @@ app.patch('/api/admin/partners/:id', requireAdmin, async (request, response, nex
               is_active=$7, updated_at=NOW() WHERE id=$8 RETURNING *`,
       [data.name, data.address, data.district, data.cuisine, data.latitude, data.longitude, active, request.params.id])).rows[0];
     return ok(response, { partner: row });
+  } catch (error) { next(error); }
+});
+
+/* ---------- clean-up of places saved before names were enforced ----------
+   Ratings left earlier are attached to places whose name is a pair of
+   coordinates, and those places have no photograph. The rows cannot simply be
+   deleted: real ratings hang off them. So the operator is shown exactly which
+   ones are affected, and can either have them looked up on Google or rename
+   them by hand. The place id never changes, so every rating stays attached. */
+const COORD_NAME_SQL = `(
+     places.name ~ '^[[:space:]]*[-+]?[0-9]{1,3}(\\.[0-9]+)?[[:space:]]*[,;][[:space:]]*[-+]?[0-9]{1,3}(\\.[0-9]+)?[[:space:]]*$'
+  OR places.name ILIKE 'geo:%'
+  OR places.name ILIKE 'pinned spot%'
+  OR places.name ILIKE 'dropped pin%'
+  OR places.name ~* '^lat[^0-9]*[-+]?[0-9]'
+)`;
+
+app.get('/api/admin/places/needs-name', requireAdmin, async (_request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT places.id, places.name, places.address, places.district,
+              places.latitude, places.longitude, places.google_place_id,
+              (places.photo_ref IS NOT NULL) AS has_google_photo,
+              (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = places.id)::int AS ratings,
+              (SELECT COUNT(*) FROM place_photos ph WHERE ph.place_id = places.id)::int AS member_photos
+         FROM places WHERE ${COORD_NAME_SQL}
+        ORDER BY ratings DESC, places.name ASC LIMIT 200`)).rows;
+    return ok(response, {
+      places: rows,
+      total: rows.length,
+      ratingsAffected: rows.reduce((sum, r) => sum + r.ratings, 0),
+      lookupAvailable: !!PLACES_KEY,
+      note: PLACES_KEY
+        ? 'Look up fills the name from Google where there is a listed business at those coordinates. Anything it cannot resolve can be renamed by hand.'
+        : 'GOOGLE_PLACES_KEY is not set, so these cannot be looked up automatically. Rename them by hand, or set the key and look them up.'
+    });
+  } catch (error) { next(error); }
+});
+
+/* Rename one place. The operator types the name; nothing is guessed. */
+app.patch('/api/admin/places/:placeId', requireAdmin, async (request, response, next) => {
+  try {
+    const name = input(request.body.name);
+    if (!name) return fail(response, 400, 'Type the name of the place.');
+    if (looksLikeCoordinates(name)) return fail(response, 400, 'That is still a pair of coordinates, not a name.');
+    const row = (await pool.query(
+      'UPDATE places SET name=$1, address=COALESCE($2, address) WHERE id=$3 RETURNING id, name, address',
+      [name.slice(0, 180), input(request.body.address) || null, request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    return ok(response, { place: row });
+  } catch (error) { next(error); }
+});
+
+/* Ask Google what is at each place's coordinates and take the name from there.
+   Only places that genuinely resolve are renamed; the rest are reported back
+   untouched so the operator knows exactly what still needs a hand. */
+app.post('/api/admin/places/lookup', requireAdmin, async (request, response, next) => {
+  try {
+    if (!PLACES_KEY) return fail(response, 400, 'GOOGLE_PLACES_KEY is not set, so there is nothing to look names up with. Rename them by hand, or set the key in Railway.');
+    const limit = Math.min(Math.max(Number(request.body.limit) || 25, 1), 50);
+    const rows = (await pool.query(
+      `SELECT id, latitude, longitude FROM places
+        WHERE ${COORD_NAME_SQL} AND latitude IS NOT NULL AND longitude IS NOT NULL
+        LIMIT $1`, [limit])).rows;
+    const renamed = [], unresolved = [];
+    for (const row of rows) {
+      try {
+        const url = 'https://maps.googleapis.com/maps/api/place/nearbysearch/json'
+          + '?location=' + row.latitude + ',' + row.longitude
+          + '&radius=120&type=establishment&key=' + encodeURIComponent(PLACES_KEY);
+        const reply = await (await fetch(url, { signal: AbortSignal.timeout(8000) })).json();
+        const hit = (reply.results || [])[0];
+        if (!hit || !hit.name) { unresolved.push({ id: row.id, reason: 'Google lists no business at those coordinates.' }); continue; }
+        await pool.query(
+          'UPDATE places SET name=$1, address=COALESCE($2, address), google_place_id=COALESCE($3, google_place_id) WHERE id=$4',
+          [String(hit.name).slice(0, 180), hit.vicinity || null, hit.place_id || null, row.id]);
+        renamed.push({ id: row.id, name: hit.name });
+      } catch (error) {
+        unresolved.push({ id: row.id, reason: 'The lookup failed: ' + error.message });
+      }
+    }
+    const left = (await pool.query(`SELECT COUNT(*)::int AS n FROM places WHERE ${COORD_NAME_SQL}`)).rows[0].n;
+    return ok(response, { renamed, unresolved, remaining: left });
+  } catch (error) { next(error); }
+});
+
+/* ---------- advertising ----------
+   The operator decides which partners are advertised in Surprise Me, how
+   strongly, and for how long. Everything here is about the business: nothing
+   in it reveals what any individual member did. */
+app.patch('/api/admin/partners/:id/ad', requireAdmin, async (request, response, next) => {
+  try {
+    const existing = (await pool.query('SELECT * FROM partner_venues WHERE id=$1', [request.params.id])).rows[0];
+    if (!existing) return fail(response, 404, 'That partner does not exist.');
+
+    const active = request.body.adActive === undefined ? existing.ad_active : !!request.body.adActive;
+    let weight = request.body.adWeight === undefined ? existing.ad_weight : Number(request.body.adWeight);
+    if (!Number.isFinite(weight)) return fail(response, 400, 'Weight must be a number from 1 to 10.');
+    weight = Math.round(weight);
+    if (weight < 1 || weight > 10) return fail(response, 400, 'Weight must be from 1 (ordinary) to 10 (shown most often).');
+
+    const day = value => {
+      if (value === undefined) return undefined;
+      const text = input(value);
+      if (!text) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+      return text;
+    };
+    const starts = day(request.body.adStartsOn);
+    const ends = day(request.body.adEndsOn);
+    if (starts === false || ends === false) return fail(response, 400, 'Dates must be written as YYYY-MM-DD.');
+    const from = starts === undefined ? existing.ad_starts_on : starts;
+    const to = ends === undefined ? existing.ad_ends_on : ends;
+    if (from && to && isoDay(from) > isoDay(to))
+      return fail(response, 400, 'The advertisement would end before it starts.');
+    if (active && !existing.is_active)
+      return fail(response, 400, `${existing.name} is switched off as a partner, so an advertisement for it would never be shown. Switch the partner on first.`);
+
+    const row = (await pool.query(
+      `UPDATE partner_venues SET ad_active=$1, ad_weight=$2, ad_starts_on=$3, ad_ends_on=$4, updated_at=NOW()
+        WHERE id=$5 RETURNING *`, [active, weight, from, to, request.params.id])).rows[0];
+    return ok(response, { partner: row });
+  } catch (error) { next(error); }
+});
+
+/* What is running right now, with the reason each one is or is not live. The
+   counts are totals; there is no per-member breakdown to look at. */
+app.get('/api/admin/ads', requireAdmin, async (_request, response, next) => {
+  try {
+    const rows = (await pool.query(
+      `SELECT id, name, district, cuisine, is_active, ad_active, ad_weight,
+              ad_starts_on, ad_ends_on, ad_impressions, tier, monthly_minor, currency
+         FROM partner_venues ORDER BY ad_active DESC, ad_weight DESC, name ASC`)).rows;
+    const now = today();
+    const described = rows.map(row => {
+      const from = isoDay(row.ad_starts_on);
+      const to = isoDay(row.ad_ends_on);
+      let state = 'running', why = `Shown about ${row.ad_weight}x as often as an ordinary partner.`;
+      if (!row.is_active) { state = 'off'; why = 'The partner itself is switched off, so nothing is shown.'; }
+      else if (!row.ad_active) { state = 'off'; why = 'No advertisement booked. Still suggested at ordinary weight.'; }
+      else if (from && from > now) { state = 'scheduled'; why = `Booked, starts ${from}.`; }
+      else if (to && to < now) { state = 'ended'; why = `Finished on ${to}.`; }
+      return { ...row, ad_starts_on: from, ad_ends_on: to, ad_state: state, ad_explanation: why };
+    });
+    return ok(response, {
+      ads: described,
+      runningNow: described.filter(a => a.ad_state === 'running').length,
+      totalImpressions: described.reduce((sum, a) => sum + Number(a.ad_impressions || 0), 0)
+    });
   } catch (error) { next(error); }
 });
 
@@ -2573,9 +2988,14 @@ app.get('/api/points', requireUser, async (request, response, next) => {
 app.get('/api/admin/overview', requireAdmin, async (request, response, next) => {
   try {
     const [venues, ads, reviews, members, content, districts, recent] = await Promise.all([
+      // "advertising" now means an advertisement that is actually live today,
+      // not merely a billing tier that was set once. The dashboard said 0 while
+      // advertisements were running, because it was counting the wrong column.
       pool.query(`SELECT COUNT(*)::int AS total,
                          COUNT(*) FILTER (WHERE is_active)::int AS active,
-                         COUNT(*) FILTER (WHERE tier='advertisement')::int AS advertising
+                         COUNT(*) FILTER (WHERE is_active AND ad_active
+                            AND (ad_starts_on IS NULL OR ad_starts_on <= CURRENT_DATE)
+                            AND (ad_ends_on   IS NULL OR ad_ends_on   >= CURRENT_DATE))::int AS advertising
                     FROM partner_venues`),
       pool.query(`SELECT COALESCE(SUM(monthly_minor),0)::bigint AS monthly_minor, currency,
                          COUNT(*)::int AS n
