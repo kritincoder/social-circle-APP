@@ -484,6 +484,13 @@ app.get('/api/status', (_request, response) => {
        written into the container's own filesystem, which the next deploy
        destroys. It is stated here in plain words so a half-finished publish
        is visible at a glance rather than discovered a week later. */
+    /* Diagnostics for the operator, not an error for members: the map works
+       either way, but a key of your own, restricted to your domain, is the
+       right end state. */
+    maps: (process.env.GOOGLE_MAPS_BROWSER_KEY || process.env.GOOGLE_MAPS_KEY)
+      ? { configured: true, verdict: 'The map is using GOOGLE_MAPS_BROWSER_KEY from this environment.' }
+      : { configured: false, verdict: 'No GOOGLE_MAPS_BROWSER_KEY is set, so the map falls back to the key that used to be written into the page. The map works, but that key is public and should be replaced with one of your own, restricted to your domain.' },
+
     photographs: storage.name === 'database'
       ? { safe: true, storedIn: 'the database', verdict: 'Photographs are stored in Postgres and survive every deploy.' }
       : {
@@ -499,20 +506,41 @@ app.get('/api/status', (_request, response) => {
    meant it shipped to every visitor and sat in the public repository, and
    changing it needed a redeploy. It comes from an environment variable now.
    GOOGLE_MAPS_BROWSER_KEY is the one to set in Railway. */
+/* The browser Maps key that was embedded in socialcircle.html before the key
+   was moved onto the server. Keeping it here is what makes the map carry on
+   working for an install that has not set the environment variable yet.
+
+   WHY THIS CONSTANT EXISTS: moving the key to GOOGLE_MAPS_BROWSER_KEY without
+   a fallback meant that on any server where that variable was not set the key
+   became an empty string, the Maps script was never loaded at all, and a map
+   that had been working simply vanished. That was a regression, and this is
+   the fix: the environment variable is preferred, and this is used when there
+   is none, which is exactly how the app behaved beforehand.
+
+   It is NOT a secret — a browser Maps key is visible to anyone who opens the
+   page, which is why Google secures it with HTTP-referrer restrictions rather
+   than by hiding it. It should still be replaced: set GOOGLE_MAPS_BROWSER_KEY
+   to a key of your own, restricted to your own domain, and this is ignored. */
+const EMBEDDED_MAPS_KEY = 'AIzaSyAxM-KHzmW00p9uMO-FBxFkCIk0Aa5lh-g';
+
 app.get('/api/config', (_request, response) => {
-  const mapsKey = process.env.GOOGLE_MAPS_BROWSER_KEY || process.env.GOOGLE_MAPS_KEY || '';
+  const configuredKey = process.env.GOOGLE_MAPS_BROWSER_KEY || process.env.GOOGLE_MAPS_KEY || '';
+  const mapsKey = configuredKey || EMBEDDED_MAPS_KEY;
   response.setHeader('Cache-Control', 'no-store');
   return ok(response, {
     mapsKey,
     hasMapsKey: !!mapsKey,
+    // true when the key came from a Railway variable, false when the app fell
+    // back to the one that used to be written into the page.
+    mapsKeyConfigured: !!configuredKey,
     // Whether the server can look places up by itself. When this is true the
     // app can still find and pin a place even if the browser map is broken.
     serverPlaceSearch: true,
     hasPlacesKey: !!PLACES_KEY,
     googleClientId: process.env.GOOGLE_CLIENT_ID || '',
-    mapsHelp: mapsKey
+    mapsHelp: configuredKey
       ? null
-      : 'GOOGLE_MAPS_BROWSER_KEY is not set, so the map will not draw. Searching for and pinning a place still works: that runs on the server.'
+      : 'The map is using the key that used to be written into the page. It works, but that key is public. Set GOOGLE_MAPS_BROWSER_KEY in Railway to one of your own, restricted to your domain.'
   });
 });
 app.get('/api/health', (_request, response) => ok(response, { status: 'healthy' }));
