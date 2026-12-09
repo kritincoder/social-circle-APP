@@ -107,14 +107,91 @@ function localDriver() {
   };
 }
 
+/* ---------- database driver ----------
+   WHY THIS IS THE DEFAULT ON RAILWAY.
+   The local driver writes under UPLOAD_DIR, and UPLOAD_DIR defaults to a
+   directory inside the project folder. On Railway the project folder IS the
+   container image, which is rebuilt from scratch on every deploy. So every
+   photograph a member uploaded was deleted the next time the app was
+   deployed, and the <img> that referenced it fell back to nothing. That is
+   why "images are not loading" kept coming back after each publish: the
+   markup was fine, the bytes were gone.
+
+   Postgres is the one part of a Railway service that survives a redeploy, so
+   the bytes live there. This needs no volume, no dashboard setting and no
+   object-storage account. Images are capped at 5 MB and are read back with a
+   long cache header, so the database is not asked for them twice.
+
+   If the library ever outgrows the database, implement an S3 driver with the
+   same four methods and set STORAGE_DRIVER=s3; nothing that calls this
+   module has to change. */
+function databaseDriver() {
+  const { pool } = require('./db');
+  let ready = null;
+  // Created on first use rather than at import time, so requiring this module
+  // never depends on the database already being reachable.
+  function ensure() {
+    if (!ready) {
+      ready = pool.query(`
+        CREATE TABLE IF NOT EXISTS media_blobs (
+          key          TEXT PRIMARY KEY,
+          content_type TEXT NOT NULL,
+          bytes        BYTEA NOT NULL,
+          byte_size    INTEGER NOT NULL,
+          owner_id     INTEGER,
+          scope        TEXT,
+          created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`).catch(error => { ready = null; throw error; });
+    }
+    return ready;
+  }
+  return {
+    name: 'database',
+    root: null,
+    async put(buffer, { kind, ownerId, scope }) {
+      const v = validate(buffer, kind);
+      if (v.error) return { error: v.error };
+      await ensure();
+      const key = [String(scope || 'misc'), String(Number(ownerId) || 0),
+        crypto.randomBytes(16).toString('hex') + v.ext].join('/');
+      await pool.query(
+        'INSERT INTO media_blobs(key, content_type, bytes, byte_size, owner_id, scope) VALUES ($1,$2,$3,$4,$5,$6)',
+        [key, v.contentType, buffer, buffer.length, Number(ownerId) || null, String(scope || 'misc')]);
+      return { key, url: '/uploads/' + key, contentType: v.contentType, bytes: buffer.length };
+    },
+    async remove(key) {
+      if (!key) return;
+      try { await ensure(); await pool.query('DELETE FROM media_blobs WHERE key=$1', [key]); } catch { /* already gone */ }
+    },
+    // Used by the /uploads route. Returns null rather than throwing when the
+    // key is unknown, so a reference to a file lost in an older deploy turns
+    // into an ordinary 404 instead of a server error.
+    async get(key) {
+      if (!key) return null;
+      await ensure();
+      const row = (await pool.query('SELECT content_type, bytes FROM media_blobs WHERE key=$1', [key])).rows[0];
+      return row ? { contentType: row.content_type, buffer: row.bytes } : null;
+    },
+    urlFor(key) { return key ? '/uploads/' + key : null; },
+    keyFromUrl(url) {
+      const m = String(url || '').match(/^\/uploads\/(.+)$/);
+      return m ? m[1] : null;
+    }
+  };
+}
+
 function createDriver() {
-  const name = (process.env.STORAGE_DRIVER || 'local').toLowerCase();
-  if (name === 'local') return localDriver();
+  // Default to the database, because that is the only store that survives a
+  // Railway redeploy. STORAGE_DRIVER=local restores the old behaviour for a
+  // machine with a real disk, or for a mounted volume.
+  const name = (process.env.STORAGE_DRIVER || 'database').toLowerCase();
+  if (name === 'local' || name === 'disk' || name === 'file') return localDriver();
+  if (name === 'database' || name === 'db' || name === 'postgres') return databaseDriver();
   // Fail loudly and early. A misconfigured driver that silently fell back to
   // local would lose files on the next redeploy, which is the exact bug this
   // module exists to fix.
   throw new Error(
-    `STORAGE_DRIVER="${name}" is not implemented. Only "local" ships today.\n` +
+    `STORAGE_DRIVER="${name}" is not implemented. "database" (the default) and "local" ship today.\n` +
     `To use object storage, implement a driver with put/remove/urlFor/keyFromUrl in src/storage.js ` +
     `(S3 or Cloudflare R2 need S3_BUCKET, S3_REGION, S3_ENDPOINT, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY ` +
     `plus the @aws-sdk/client-s3 dependency), then set STORAGE_DRIVER to it. ` +
