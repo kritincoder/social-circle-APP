@@ -1498,9 +1498,20 @@ html[data-theme="dark"]{
 
 /* The tint pass is what makes glass look lit rather than merely see-through.
    Every glass surface gets it, drawn above the blur and below the content. */
+/* BUG FIXED HERE: this rule used to set position:relative on all of these.
+   Media queries add no specificity, so a flat rule like this one overrode
+   .tabbar's position:fixed inside @media (max-width:860px), and overrode the
+   fixed/absolute positioning of the drawers and the map sheet outright. On a
+   phone the bottom navigation fell into normal flow at the top of the page,
+   on top of the screen title, and the sheets stopped being overlays. The
+   positioned elements already establish a containing block for ::after, so
+   only the static ones need position at all. */
 .topbar, .tabbar, .mapSheet, #notifDrawer, #moreDrawer, .searchPanel,
 .formSheet, .createSheet, .districtChip, .swipe-btn, .threadHeader{
-  position:relative; isolation:isolate;
+  isolation:isolate;
+}
+.searchPanel, .formSheet, .createSheet, .districtChip, .swipe-btn, .threadHeader{
+  position:relative;
 }
 .topbar::after, .tabbar::after, .mapSheet::after, #notifDrawer::after,
 #moreDrawer::after, .searchPanel::after, .formSheet::after, .createSheet::after,
@@ -1775,6 +1786,33 @@ html[data-theme="dark"] .navItem.active::after{
 .navItem.createBtn{ background:var(--teal); }
 .navItem.createBtn::before{ transform:scale(1); opacity:1; }
 .navItem.createBtn::after{ opacity:1; }
+
+/* The filled selection belongs to the side navigation, where a row is wide
+   enough to carry it. In the phone tab bar a filled rectangle behind one of
+   six items reads as a misplaced block — which is exactly how it looked — so
+   the bar keeps the usual convention: the active item's icon and label take
+   the accent colour and nothing is filled. */
+.tabbar .navItem::before,
+.tabbar .navItem::after,
+.tabbar .navItem.createBtn::before,
+.tabbar .navItem.createBtn::after{ content:none; display:none; }
+.tabbar .navItem,
+.tabbar .navItem.active,
+.tabbar .navItem.createBtn{ background:transparent; box-shadow:none; color:var(--ink-soft); }
+.tabbar .navItem.active{ color:var(--teal); font-weight:700; }
+.tabbar .navItem.createBtn{ color:var(--ink-soft); }
+.tabbar .navItem.active .ic{ color:var(--teal); }
+/* The dark theme sets its own fill on an active nav row, at a specificity that
+   beat the rules above and painted a white block behind the active tab. */
+html[data-theme="dark"] .tabbar .navItem,
+html[data-theme="dark"] .tabbar .navItem:hover,
+html[data-theme="dark"] .tabbar .navItem.active,
+html[data-theme="dark"] .tabbar .navItem.createBtn{ background:transparent; box-shadow:none; }
+html[data-theme="dark"] .tabbar .navItem.active{ color:var(--teal); }
+/* The round Create button took its fill from --ink, which is nearly white in
+   the dark theme — a white circle with a white plus on it. Pairing it with
+   --paper inverts correctly in both themes. */
+.tabbar .createBtn .ic{ background:var(--ink); color:var(--paper); }
 
 /* Chips and segmented choices get the same arrival. */
 .chip, .districtChip{ position:relative; isolation:isolate; overflow:hidden; }
@@ -2061,13 +2099,15 @@ html[data-theme="dark"] input, html[data-theme="dark"] textarea,
 html[data-theme="dark"] select{ background:var(--surface-sunken); }
 
 /* The Create row keeps its accent in both themes; a dark-mode rule for every
-   nav row's fill was overriding it. */
-html[data-theme="dark"] .navItem.createBtn::before,
-.navItem.createBtn::before{ background:var(--teal) !important; }
-html[data-theme="dark"] .navItem.createBtn,
-.navItem.createBtn{ background:var(--teal) !important; color:var(--accent-ink) !important; }
-html[data-theme="dark"] .navItem.createBtn:hover,
-.navItem.createBtn:hover{ color:var(--accent-ink) !important; }
+   nav row's fill was overriding it. Scoped to the side navigation: unscoped
+   and !important, it also painted a teal rectangle behind Create in the phone
+   tab bar, where the design is a round button rather than a filled cell. */
+html[data-theme="dark"] .sidenav .navItem.createBtn::before,
+.sidenav .navItem.createBtn::before{ background:var(--teal) !important; }
+html[data-theme="dark"] .sidenav .navItem.createBtn,
+.sidenav .navItem.createBtn{ background:var(--teal) !important; color:var(--accent-ink) !important; }
+html[data-theme="dark"] .sidenav .navItem.createBtn:hover,
+.sidenav .navItem.createBtn:hover{ color:var(--accent-ink) !important; }
 
 /* ---------- PLACE PHOTOGRAPHS ---------- */
 .sheetPhoto{
@@ -2274,6 +2314,105 @@ html[data-theme="dark"] .agCard{ box-shadow:inset 0 1px 0 rgba(255,255,255,.06),
 .et-img.hasPhoto::after, .sc-img.hasPhoto::after,
 .st-img.hasPhoto::after, .placeHero.hasPhoto::after{ content:''; }
 
+
+/* =========================================================
+   RATINGS INSIDE A MAP PIN
+   A pin answers "who of mine rated this, and how much". Circle members are
+   marked, because that is the whole reason to look.
+========================================================= */
+/* The sheet grew when the ratings moved into it, so it is capped and scrolls
+   inside rather than running off the top of a phone screen. */
+.mapSheet{ max-height:calc(100% - 32px); overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
+.sheetRatings{ margin-top:14px; border-top:1px solid var(--line); padding-top:12px; }
+.sheetRatingsWait{ font-size:12.5px; color:var(--ink-faint); margin:0; }
+.sheetRatingsHead{ display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+.sheetAvg{ font-size:22px; font-weight:700; letter-spacing:-.02em; color:var(--ink); line-height:1; }
+.sheetAvgStars{ font-size:13px; color:var(--star); letter-spacing:1px; }
+.sheetAvgCount{ font-size:12px; color:var(--ink-faint); }
+.sheetRatingsLabel{ font-size:10.5px; font-weight:700; letter-spacing:.09em; text-transform:uppercase;
+  color:var(--ink-faint); margin:12px 0 6px; }
+.sheetRating{ display:grid; grid-template-columns:1fr auto; gap:2px 10px; align-items:center;
+  padding:8px 10px; border-radius:12px; background:var(--surface-sunken); margin-bottom:6px; }
+.sheetRating.isCircle{ background:color-mix(in srgb, var(--teal) 10%, var(--surface-sunken)); box-shadow:inset 2px 0 0 var(--teal); }
+.sheetRatingWho{ display:flex; align-items:center; gap:8px; min-width:0; }
+.sheetRatingPic{ width:24px; height:24px; border-radius:50%; object-fit:cover; flex:0 0 24px;
+  display:grid; place-items:center; font-size:10px; font-weight:700; }
+.sheetRatingInitials{ background:var(--teal); color:var(--accent-ink, #fff); }
+.sheetRatingName{ font-size:13px; font-weight:600; color:var(--ink); overflow:hidden;
+  text-overflow:ellipsis; white-space:nowrap; }
+.sheetRatingStars{ font-size:12px; color:var(--star); letter-spacing:1px; white-space:nowrap; }
+.sheetRatingText{ grid-column:1 / -1; font-size:12.5px; color:var(--ink-soft); line-height:1.45; }
+.sheetRatingsMore{ margin-top:4px; background:none; border:0; padding:6px 0; font-size:12.5px;
+  font-weight:600; color:var(--link); cursor:pointer; }
+@media (max-width:420px){
+  .sheetRating{ padding:8px; }
+  .sheetRatingName{ max-width:46vw; }
+}
+
+/* =========================================================
+   OPERATOR MODE
+   An operator account is for running the business, not for using the app.
+   When one is signed in, the member navigation, the member screens and the
+   member tools in the top bar are all gone: the portal is the whole window.
+   This is presentation. Every operator route is still checked on the server,
+   and no member route is opened up by it.
+========================================================= */
+.opOnly{ display:none; }
+html[data-operator="1"] .opOnly{ display:inline-flex; }
+html[data-operator="1"] .tabbar,
+html[data-operator="1"] .sidenav,
+html[data-operator="1"] #themeBtn,
+html[data-operator="1"] #searchBtn,
+html[data-operator="1"] #notifBtn,
+html[data-operator="1"] #settingsBtn,
+html[data-operator="1"] #profileBtn,
+html[data-operator="1"] #notifDrawer,
+html[data-operator="1"] #moreDrawer,
+html[data-operator="1"] .createBtn{ display:none !important; }
+/* Only the portal can be on screen, whatever else tries to open. */
+html[data-operator="1"] .screen{ display:none !important; left:0; bottom:0; }
+html[data-operator="1"] #screen-admin{ display:block !important; }
+html[data-operator="1"] .tLeft::after{
+  content:'Operator'; margin-left:10px; padding:3px 9px; border-radius:100px;
+  background:var(--ink); color:var(--paper); font-size:10.5px; font-weight:700;
+  letter-spacing:.08em; text-transform:uppercase; font-family:inherit;
+}
+@media (max-width:520px){
+  html[data-operator="1"] .tLeft::after{ margin-left:7px; padding:3px 7px; font-size:9.5px; }
+  #opSignOut{ padding:7px 12px; font-size:12.5px; }
+}
+
+/* ---------- OPERATOR: ADVERTISING AND CLEAN-UP ---------- */
+.adCampaigns{ display:grid; gap:12px; }
+.adCampaign{ border:1px solid var(--line); border-radius:var(--r-lg, 16px); padding:14px 16px; background:var(--card-bg); }
+.adCampaign.isLive{ border-color:var(--teal); box-shadow:inset 3px 0 0 var(--teal); }
+.adCampaignHead{ display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+.adCampaignName{ font-size:15px; font-weight:700; letter-spacing:-0.012em; }
+.adCampaignWhere{ font-size:12.5px; color:var(--ink-soft); margin-top:2px; }
+.adCampaignWhy{ font-size:12.5px; color:var(--ink-faint); margin:8px 0 10px; }
+.adState{ font-size:10.5px; font-weight:700; letter-spacing:.07em; text-transform:uppercase;
+  padding:4px 9px; border-radius:100px; white-space:nowrap; background:var(--surface-sunken); color:var(--ink-soft); }
+.adState-running{ background:var(--teal); color:var(--accent-ink,#fff); }
+.adState-scheduled{ background:color-mix(in srgb, var(--teal) 16%, var(--surface-sunken)); color:var(--link); }
+.adCampaignFields{ display:grid; grid-template-columns:repeat(auto-fit,minmax(118px,1fr)); gap:10px; }
+.adCampaignFields label{ display:flex; flex-direction:column; gap:4px; font-size:11px; font-weight:700;
+  letter-spacing:.06em; text-transform:uppercase; color:var(--ink-faint); }
+.adCampaignFields input, .adCampaignFields select{ font-size:14px; padding:9px 10px; min-height:40px; }
+.adCampaignFoot{ display:flex; justify-content:space-between; align-items:center; gap:12px; margin-top:12px; flex-wrap:wrap; }
+.adCampaignCount{ font-size:12.5px; color:var(--ink-faint); }
+
+.adCleanList{ display:grid; gap:10px; }
+.adCleanRow{ border:1px solid var(--line); border-radius:var(--r-lg, 16px); padding:12px 14px; background:var(--card-bg); }
+.adCleanTop{ display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; align-items:baseline; }
+.adCleanName{ font-size:12.5px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  background:var(--surface-sunken); padding:3px 7px; border-radius:6px; word-break:break-all; color:var(--ink-soft); }
+.adCleanMeta{ font-size:12px; color:var(--ink-faint); white-space:nowrap; }
+.adCleanFields{ display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-top:10px; }
+.adCleanFields input{ font-size:14px; padding:9px 10px; min-height:40px; }
+@media (max-width:620px){
+  .adCleanFields{ grid-template-columns:1fr; }
+  .adCampaignFields{ grid-template-columns:1fr 1fr; }
+}
 </style>
 </head>
 <body>
@@ -2361,6 +2500,7 @@ html[data-theme="dark"] .agCard{ box-shadow:inset 0 1px 0 rgba(255,255,255,.06),
       <button class="iconBtn" id="notifBtn" title="Notifications"><span class="badge" id="notifBadge"></span></button>
       <button class="iconBtn" id="settingsBtn" title="Settings"></button>
       <button class="iconBtn" id="profileBtn" title="Profile"><span class="avatar" id="topAvatar">Y</span></button>
+      <button class="pillBtn opOnly" id="opSignOut" type="button">Sign out</button>
     </div>
   </div>
 
@@ -3286,7 +3426,8 @@ const API_NEVER_CACHE = [
   /\/api\/outings\/\d+/,      // one outing, opened deliberately
   /\/api\/polls\/\d+/,        // one poll, likewise
   /\/api\/expenses\/\d+/,     // one expense's breakdown
-  /\/api\/location/           // positions are the definition of live
+  /\/api\/location/,          // positions are the definition of live
+  /\/reviews(\?|$)/           // a pin must show the rating just left, not a cached one
 ];
 const apiInflight = new Map();
 const apiCache = new Map();
@@ -4159,7 +4300,9 @@ function placeSheetHtml(p){
     <h3>${escHtml(p.name)}</h3>
     <p class="sheetWhere" id="sheetWhere-${escAttr(p.id)}">${escHtml([p.address,p.district].filter(Boolean).join(' · '))}</p>
     ${proof?`<p style="font-size:12.5px;color:var(--link);margin-top:8px;font-weight:600;">${proof}</p>`:''}
+    <div class="sheetRatings" id="sheetRatings-${escAttr(p.id)}"><p class="sheetRatingsWait">Loading what your circle said…</p></div>
     <div class="feedMeta"><button class="pillBtn ${isSaved?'saved':''}" onclick="toggleSavePlace('${p.id}')">${isSaved?'Saved':'Save'}</button>
+    <button class="pillBtn" onclick="addPlacePhoto('${escAttr(p.id)}')">Add a photo</button>
     <button class="pillBtn" onclick="openPlace('${p.id}')">Full page</button>
     <button class="pillBtn" onclick="window.open('${escAttr(maps)}','_blank','noopener')">Open in Maps</button>
     <button class="pillBtn" onclick="window.open('${escAttr(dir)}','_blank','noopener')">Directions</button></div>`;
@@ -4186,6 +4329,85 @@ async function hydratePlaceSheet(id){
       whereEl.textContent = r.json.data.label;
     }
   }
+  renderSheetRatings(id);
+}
+
+/* The pin used to show only a number ("3 reviews from your circle"). The
+   question people actually open a pin to answer is which friend rated it and
+   how much, so the ratings themselves go in the pin. Circle members come
+   first; a rating with no words still appears, because the stars are the
+   answer. Nothing is invented: an empty list says it is empty. */
+async function renderSheetRatings(id){
+  const box = document.getElementById('sheetRatings-' + id);
+  if(!box) return;
+  const r = await apiCallRaw('/api/places/' + encodeURIComponent(id) + '/reviews', { method:'GET' });
+  if(!(r.reachable && r.json && r.json.success)){
+    box.innerHTML = '<p class="sheetRatingsWait">Ratings could not be loaded just now.</p>';
+    return;
+  }
+  const list = r.json.data.reviews || [];
+  const sum = r.json.data.summary || {};
+  if(!list.length){
+    box.innerHTML = '<p class="sheetRatingsWait">No one has rated this yet. Yours would be the first.</p>';
+    return;
+  }
+  const circle = list.filter(x=>x.in_circle || x.is_me);
+  const others = list.filter(x=>!(x.in_circle || x.is_me));
+  const head = `<div class="sheetRatingsHead">
+      <span class="sheetAvg">${sum.average ? Number(sum.average).toFixed(1) : '—'}</span>
+      <span class="sheetAvgStars">${stars(sum.average)}</span>
+      <span class="sheetAvgCount">${sum.total} ${Number(sum.total)===1?'rating':'ratings'}${Number(sum.circle_total)>0?' · '+sum.circle_total+' from your circle':''}</span>
+    </div>`;
+  const row = x => `<div class="sheetRating${(x.in_circle||x.is_me)?' isCircle':''}">
+      <span class="sheetRatingWho">${x.author_photo?`<img class="sheetRatingPic" src="${escAttr(x.author_photo)}" alt="">`:`<span class="sheetRatingPic sheetRatingInitials">${escHtml(initials(x.author_name||x.author_username))}</span>`}
+        <span class="sheetRatingName">${escHtml(x.is_me ? 'You' : (x.author_name || x.author_username))}</span></span>
+      <span class="sheetRatingStars" title="${x.rating} out of 5">${stars(x.rating)}</span>
+      ${x.review && x.review.trim() ? `<span class="sheetRatingText">${escHtml(x.review)}</span>` : ''}
+    </div>`;
+  box.innerHTML = head
+    + (circle.length ? `<p class="sheetRatingsLabel">From your circle</p>` + circle.slice(0,6).map(row).join('') : '')
+    + (others.length ? `<p class="sheetRatingsLabel">Everyone else</p>` + others.slice(0, circle.length?3:6).map(row).join('') : '')
+    + (list.length > 9 ? `<button class="sheetRatingsMore" onclick="openPlace('${escAttr(id)}')">See all ${list.length} ratings</button>` : '');
+}
+
+/* A member adds their own photograph of a place. This is how places get real
+   pictures when no Google photo key is configured. */
+function addPlacePhoto(id){
+  let picker = document.getElementById('placePhotoPicker');
+  if(!picker){
+    picker = document.createElement('input');
+    picker.type = 'file'; picker.accept = 'image/*'; picker.id = 'placePhotoPicker';
+    picker.style.display = 'none';
+    document.body.appendChild(picker);
+  }
+  picker.value = '';
+  picker.onchange = async () => {
+    const file = picker.files && picker.files[0];
+    if(!file) return;
+    const body = new FormData();
+    body.append('photo', file);
+    toast('Uploading your photograph…');
+    const r = await apiCallRaw('/api/places/' + encodeURIComponent(id) + '/photo', { method:'POST', body });
+    if(r.reachable && r.json && r.json.success){
+      toast('Photograph added. Thank you.');
+      // Show it at once wherever this place's picture is on screen: the pin
+      // sheet and the full page both carry one. The cache-buster is needed
+      // because the previous answer was a 404 the browser remembers.
+      const bust = photoUrl(id, 800) + '&v=' + Date.now();
+      const photoEl = document.getElementById('sheetPhoto-' + id);
+      if(photoEl){
+        photoEl.style.backgroundImage = `linear-gradient(160deg, rgba(14,18,22,.12), rgba(14,18,22,.5)), url('${bust}')`;
+        photoEl.classList.add('hasPhoto');
+      }
+      const hero = document.querySelector('#placeDetailBody .placeHero');
+      if(hero && state.activePlace === id){
+        hero.style.backgroundImage = `linear-gradient(160deg, rgba(20,23,26,.2), rgba(20,23,26,.45)), url('${bust}')`;
+      }
+    } else {
+      toast((r.json && r.json.message) || 'That photograph could not be uploaded.');
+    }
+  };
+  picker.click();
 }
 function eventSheetHtml(e){
   const interested = e.my_interest===true || state.savedEvents.has(String(e.id));
@@ -4240,6 +4462,7 @@ function renderPlaceDetail(id){
     <div class="feedMeta" style="margin:14px 0 6px;">
       <button class="pillBtn ${isSaved?'saved':''}" onclick="toggleSavePlace('${p.id}')">${isSaved?'Saved':'Save'}</button>
       <button class="pillBtn" onclick="openCreate('${p.id}')">Post an experience</button>
+      <button class="pillBtn" onclick="addPlacePhoto('${escAttr(p.id)}')">Add a photo</button>
       <button class="pillBtn" onclick="sharePlace('${p.id}')">Share</button>
       <button class="pillBtn" onclick="switchScreen('map'); setTimeout(()=>openSheet(placeSheetHtml(places.find(x=>x.id==='${p.id}'))),80)">View on map</button>
     </div>
@@ -6758,8 +6981,10 @@ async function submitAdminGate(){
     return show('That account is not an operator account.');
   }
   closeAdminGate();
+  rememberOperatorSession(true);   // set before enterApp, so checkAdmin sees it
   enterApp(r.json.data.user);
-  setTimeout(()=>switchScreen('admin'), 400);
+  setOperatorMode(true);
+  setTimeout(()=>{ setOperatorMode(true); switchScreen('admin'); }, 400);
 }
 var adminPartners = [];
 var adminDistricts = [];
@@ -6773,6 +6998,50 @@ async function checkAdmin(){
   const r = await apiCallRaw('/api/admin/me', { method:'GET' });
   adminIsAdmin = !!(r.reachable && r.json && r.json.success && r.json.data.isAdmin);
   document.querySelectorAll('.navItem[data-screen="admin"]').forEach(el=>el.remove());
+  // Operator mode follows HOW you signed in, not what the account is. An
+  // account can be both an operator and a member — if the flag alone decided
+  // it, flagging your own account would take the whole app away from you.
+  setOperatorMode(adminIsAdmin && operatorSessionWanted());
+}
+
+/* Remembered for this browser tab only, so a refresh keeps you in the portal
+   and an ordinary sign-in elsewhere is unaffected. Private browsing and
+   blocked storage both throw, so every access is guarded; the fallback is the
+   member app, which is the safe direction to fail in. */
+function operatorSessionWanted(){
+  try { return sessionStorage.getItem('sc_operator') === '1'; } catch(e){ return false; }
+}
+function rememberOperatorSession(on){
+  try { on ? sessionStorage.setItem('sc_operator','1') : sessionStorage.removeItem('sc_operator'); } catch(e){}
+}
+
+/* An operator account runs the business; it is not a member account. So when
+   one is signed in there is no member navigation, no feed, no messaging and
+   no Create button — only the portal. There is nothing in here for an
+   operator to use as a member, which is the point. Day-to-day use of the app
+   is done from an ordinary account. */
+function setOperatorMode(on){
+  const root = document.documentElement;
+  rememberOperatorSession(on);
+  if(on){
+    root.setAttribute('data-operator','1');
+    if(typeof state === 'object') state.screen = 'admin';
+    document.querySelectorAll('.screen').forEach(el=>el.classList.toggle('active', el.id === 'screen-admin'));
+    const out = document.getElementById('opSignOut');
+    if(out && !out._wired){
+      out._wired = true;
+      out.onclick = async ()=>{
+        out.disabled = true; out.textContent = 'Signing out\u2026';
+        rememberOperatorSession(false);
+        await apiCallRaw('/api/auth/logout', { method:'POST' });
+        location.reload();
+      };
+    }
+    loadAdmin();
+  } else {
+    root.removeAttribute('data-operator');
+    document.querySelectorAll('.screen').forEach(el=>{ el.style.removeProperty('display'); });
+  }
 }
 
 /* The dashboard. Three panels: what is live, who the partners are, and the
@@ -6817,7 +7086,7 @@ function renderAdminOverview(){
     : '—';
   box.innerHTML = `
     <div class="adStats">
-      ${statTile(d.venues.active + ' / ' + d.venues.total, 'Partners active', d.venues.advertising + ' on the advertisement tier')}
+      ${statTile(d.venues.active + ' / ' + d.venues.total, 'Partners active', d.venues.advertising + ' advertising right now')}
       ${statTile(rev, 'Recurring, per month', d.adRevenue.length ? 'From active advertisement tiers' : 'No active advertisement billing yet')}
       ${statTile(d.members.total.toLocaleString(), 'Members', '+' + d.members.joined_30 + ' in the last 30 days')}
       ${statTile(d.reviews.total.toLocaleString(), 'Reviews', d.reviews.written + ' written · ' + d.reviews.avg_rating + ' average')}
@@ -6830,7 +7099,9 @@ function renderAdminOverview(){
 
 const AD_TABS = [
   { id:'running',  label:'What is running' },
+  { id:'ads',      label:'Advertising' },
   { id:'partners', label:'Partners' },
+  { id:'cleanup',  label:'Clean-up' },
   { id:'settings', label:'Settings' }
 ];
 function renderAdminTabs(){
@@ -6845,8 +7116,144 @@ function renderAdminPanel(){
   const box = document.getElementById('adPanel');
   if(!box || !adOverview) return;
   if(adTab === 'running') return renderAdRunning(box);
+  if(adTab === 'ads') return renderAdCampaigns(box);
+  if(adTab === 'cleanup') return renderAdCleanup(box);
   if(adTab === 'settings') return renderAdSettings(box);
   return renderAdPartners(box);
+}
+
+/* ---------- ADVERTISING ----------
+   Which partner restaurants are being pushed in Surprise Me, how hard, and
+   between which dates. Weight 1 is ordinary; weight 10 means the restaurant
+   is picked roughly ten times as often as an ordinary partner. The figures
+   are venue totals — there is no screen anywhere that shows which member saw
+   which advertisement, and no endpoint that could answer it. */
+async function renderAdCampaigns(box){
+  box.innerHTML = skeletonCards(2, true);
+  const r = await apiCallRaw('/api/admin/ads', { method:'GET', fresh:true });
+  if(!(r.reachable && r.json && r.json.success)){
+    box.innerHTML = `<div class="emptyState"><p class="lead">The advertising list could not be loaded.</p></div>`;
+    return;
+  }
+  const d = r.json.data;
+  const ads = d.ads || [];
+  if(!ads.length){
+    box.innerHTML = `<div class="emptyState"><p class="lead">No partner restaurants yet.</p>
+      <p>Onboard a restaurant under Partners first. An advertisement can only point at a real partner.</p></div>`;
+    return;
+  }
+  const stateChip = a => `<span class="adState adState-${a.ad_state}">${escHtml(
+    a.ad_state === 'running' ? 'Running' : a.ad_state === 'scheduled' ? 'Scheduled'
+    : a.ad_state === 'ended' ? 'Ended' : 'Off')}</span>`;
+  box.innerHTML = `
+    <div class="adStats">
+      ${statTile(d.runningNow, 'Advertisements running now', 'Out of ' + ads.length + ' partners')}
+      ${statTile(Number(d.totalImpressions).toLocaleString(), 'Times an advertisement was shown', 'A venue total, not a person\u2019s')}
+    </div>
+    <p class="screenSub" style="margin:4px 0 16px;">Weight 1 is an ordinary partner. Weight 10 means this restaurant is suggested about ten times as often. Leave the dates empty to run it until you switch it off.</p>
+    <div class="adCampaigns">${ads.map(a=>`
+      <div class="adCampaign${a.ad_state==='running'?' isLive':''}" data-ad="${escAttr(a.id)}">
+        <div class="adCampaignHead">
+          <div><div class="adCampaignName">${escHtml(a.name)}</div>
+            <div class="adCampaignWhere">${escHtml([a.district, a.cuisine].filter(Boolean).join(' \u00b7 ')||'\u2014')}</div></div>
+          ${stateChip(a)}
+        </div>
+        <p class="adCampaignWhy">${escHtml(a.ad_explanation)}</p>
+        <div class="adCampaignFields">
+          <label>Advertise
+            <select data-f="adActive"><option value="1"${a.ad_active?' selected':''}>On</option><option value="0"${a.ad_active?'':' selected'}>Off</option></select></label>
+          <label>Weight
+            <input type="number" min="1" max="10" step="1" data-f="adWeight" value="${Number(a.ad_weight)||1}"></label>
+          <label>Starts
+            <input type="date" data-f="adStartsOn" value="${escAttr(a.ad_starts_on||'')}"></label>
+          <label>Ends
+            <input type="date" data-f="adEndsOn" value="${escAttr(a.ad_ends_on||'')}"></label>
+        </div>
+        <div class="adCampaignFoot">
+          <span class="adCampaignCount">Shown ${Number(a.ad_impressions).toLocaleString()} times</span>
+          <button class="pillBtn primary" data-save="${escAttr(a.id)}">Save</button>
+        </div>
+      </div>`).join('')}</div>`;
+  box.querySelectorAll('[data-save]').forEach(btn=>{
+    btn.onclick = async ()=>{
+      const card = btn.closest('.adCampaign');
+      const field = f => card.querySelector(`[data-f="${f}"]`);
+      btn.disabled = true; btn.textContent = 'Saving\u2026';
+      const res = await apiCallRaw('/api/admin/partners/' + encodeURIComponent(btn.dataset.save) + '/ad', {
+        method:'PATCH', body: JSON.stringify({
+          adActive: field('adActive').value === '1',
+          adWeight: Number(field('adWeight').value),
+          adStartsOn: field('adStartsOn').value,
+          adEndsOn: field('adEndsOn').value
+        })});
+      btn.disabled = false; btn.textContent = 'Save';
+      if(res.reachable && res.json && res.json.success){ toast('Advertisement updated'); renderAdCampaigns(box); }
+      else toast((res.json && res.json.message) || 'That could not be saved.');
+    };
+  });
+}
+
+/* ---------- CLEAN-UP ----------
+   Places saved before a real name was required. Their ratings are real, so
+   the rows are not deleted; they are renamed, and every rating stays with
+   them. Nothing here guesses a name: Google supplies it, or you type it. */
+async function renderAdCleanup(box){
+  box.innerHTML = skeletonCards(2, true);
+  const r = await apiCallRaw('/api/admin/places/needs-name', { method:'GET', fresh:true });
+  if(!(r.reachable && r.json && r.json.success)){
+    box.innerHTML = `<div class="emptyState"><p class="lead">The clean-up list could not be loaded.</p></div>`;
+    return;
+  }
+  const d = r.json.data;
+  if(!d.total){
+    box.innerHTML = `<div class="emptyState"><p class="lead">Nothing to clean up.</p>
+      <p>No place is named after its coordinates. New posts cannot create one \u2014 a place without a real name is refused.</p></div>`;
+    return;
+  }
+  box.innerHTML = `
+    <div class="adStats">
+      ${statTile(d.total, 'Places named after coordinates', 'Saved before names were required')}
+      ${statTile(d.ratingsAffected, 'Ratings attached to them', 'These stay attached when renamed')}
+    </div>
+    <p class="screenSub" style="margin:4px 0 14px;">${escHtml(d.note)}</p>
+    ${d.lookupAvailable ? `<div class="feedMeta" style="margin-bottom:14px;">
+      <button class="pillBtn primary" id="adLookupBtn">Look up the next 25 on Google</button></div>` : ''}
+    <div class="adCleanList">${d.places.map(p=>`
+      <div class="adCleanRow" data-place="${escAttr(p.id)}">
+        <div class="adCleanTop">
+          <code class="adCleanName">${escHtml(p.name)}</code>
+          <span class="adCleanMeta">${p.ratings} ${p.ratings===1?'rating':'ratings'}${p.member_photos?` \u00b7 ${p.member_photos} photo${p.member_photos===1?'':'s'}`:' \u00b7 no photo'}</span>
+        </div>
+        <div class="adCleanFields">
+          <input type="text" placeholder="What is actually there?" data-f="name" value="">
+          <input type="text" placeholder="Address (optional)" data-f="address" value="${escAttr(p.address||'')}">
+          <button class="pillBtn" data-rename="${escAttr(p.id)}">Rename</button>
+        </div>
+      </div>`).join('')}</div>`;
+  const lookup = document.getElementById('adLookupBtn');
+  if(lookup) lookup.onclick = async ()=>{
+    lookup.disabled = true; lookup.textContent = 'Looking up\u2026';
+    const res = await apiCallRaw('/api/admin/places/lookup', { method:'POST', body: JSON.stringify({ limit:25 }) });
+    lookup.disabled = false; lookup.textContent = 'Look up the next 25 on Google';
+    if(res.reachable && res.json && res.json.success){
+      const n = (res.json.data.renamed||[]).length, left = res.json.data.remaining;
+      toast(n ? `${n} renamed, ${left} still to do` : 'Google could not name any of those');
+      renderAdCleanup(box);
+    } else toast((res.json && res.json.message) || 'The lookup failed.');
+  };
+  box.querySelectorAll('[data-rename]').forEach(btn=>{
+    btn.onclick = async ()=>{
+      const row = btn.closest('.adCleanRow');
+      const name = row.querySelector('[data-f="name"]').value.trim();
+      if(!name){ toast('Type the name of the place first'); return; }
+      btn.disabled = true; btn.textContent = 'Saving\u2026';
+      const res = await apiCallRaw('/api/admin/places/' + encodeURIComponent(btn.dataset.rename), {
+        method:'PATCH', body: JSON.stringify({ name, address: row.querySelector('[data-f="address"]').value.trim() })});
+      btn.disabled = false; btn.textContent = 'Rename';
+      if(res.reachable && res.json && res.json.success){ toast('Renamed. Its ratings stayed with it.'); renderAdCleanup(box); }
+      else toast((res.json && res.json.message) || 'That could not be saved.');
+    };
+  });
 }
 
 function renderAdRunning(box){
