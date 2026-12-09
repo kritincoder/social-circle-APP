@@ -591,3 +591,59 @@ CREATE UNIQUE INDEX IF NOT EXISTS partner_venues_unique_name
    value in pinning an empty field and reviewing it. */
 ALTER TABLE places ADD COLUMN IF NOT EXISTS google_place_id VARCHAR(255);
 CREATE INDEX IF NOT EXISTS places_google_id ON places(google_place_id) WHERE google_place_id IS NOT NULL;
+
+/* ------------------------------------------------------------------
+   MEDIA BLOBS
+   Uploaded photographs live here rather than on the container's disk.
+   Railway rebuilds the container image on every deploy, so anything
+   written under the project directory was destroyed on the next
+   publish — which is why members' photographs kept disappearing.
+   Postgres survives a redeploy, so the bytes do too, with no volume
+   to mount and no object-storage account to configure.
+   ------------------------------------------------------------------ */
+CREATE TABLE IF NOT EXISTS media_blobs (
+  key          TEXT PRIMARY KEY,
+  content_type TEXT NOT NULL,
+  bytes        BYTEA NOT NULL,
+  byte_size    INTEGER NOT NULL,
+  owner_id     INTEGER,
+  scope        TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS media_blobs_owner ON media_blobs(owner_id);
+
+/* ------------------------------------------------------------------
+   PLACE PHOTOGRAPHS BY MEMBERS
+   Google Places photographs need GOOGLE_PLACES_KEY. Without that key
+   a place had no picture at all. A member who has been there can now
+   attach their own photograph, which means the app shows real images
+   of real places with nothing configured. These are genuine member
+   uploads; nothing here is stock imagery.
+   ------------------------------------------------------------------ */
+CREATE TABLE IF NOT EXISTS place_photos (
+  id          BIGSERIAL PRIMARY KEY,
+  place_id    VARCHAR(180) NOT NULL REFERENCES places(id) ON DELETE CASCADE,
+  user_id     BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  media_url   TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS place_photos_place ON place_photos(place_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS place_photos_user ON place_photos(user_id);
+
+/* ------------------------------------------------------------------
+   ADVERTISING IN SURPRISE ME
+   The operator decides which partner restaurants are being advertised,
+   how strongly, and between which dates. Surprise Me weights its pick
+   by this. Only aggregate impression counts are kept: there is no
+   record of which member saw which advertisement, because the operator
+   is not supposed to be able to see what any individual is doing.
+   ------------------------------------------------------------------ */
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS ad_active BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS ad_weight SMALLINT NOT NULL DEFAULT 3;
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS ad_starts_on DATE;
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS ad_ends_on DATE;
+ALTER TABLE partner_venues ADD COLUMN IF NOT EXISTS ad_impressions BIGINT NOT NULL DEFAULT 0;
+DO $$ BEGIN
+  ALTER TABLE partner_venues ADD CONSTRAINT partner_ad_weight_range CHECK (ad_weight BETWEEN 1 AND 10) NOT VALID;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE INDEX IF NOT EXISTS partner_venues_running_ads ON partner_venues(district) WHERE ad_active;
