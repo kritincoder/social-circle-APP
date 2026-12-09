@@ -541,7 +541,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
   updated_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-INSERT INTO app_settings(key, value) VALUES ('points_tier', '15000')
+INSERT INTO app_settings(key, value) VALUES ('points_tier', '1500')
   ON CONFLICT (key) DO NOTHING;
 INSERT INTO app_settings(key, value) VALUES ('points_tier_label', 'Reward tier')
   ON CONFLICT (key) DO NOTHING;
@@ -647,3 +647,25 @@ DO $$ BEGIN
   ALTER TABLE partner_venues ADD CONSTRAINT partner_ad_weight_range CHECK (ad_weight BETWEEN 1 AND 10) NOT VALID;
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 CREATE INDEX IF NOT EXISTS partner_venues_running_ads ON partner_venues(district) WHERE ad_active;
+
+/* ------------------------------------------------------------------
+   AUTOMATIC PLACE PHOTOGRAPHS
+   A place looks for its own photograph as soon as it is created, so a
+   picture appears without anyone uploading one. photo_url holds an
+   image fetched from a source other than Google (Wikimedia Commons),
+   photo_source records where it came from so the credit can be shown,
+   and photo_checked_at stops the app asking again and again for a
+   place that genuinely has no picture.
+   ------------------------------------------------------------------ */
+ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_url TEXT;
+ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_source VARCHAR(32);
+ALTER TABLE places ADD COLUMN IF NOT EXISTS photo_checked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS places_photo_pending ON places(photo_checked_at)
+  WHERE photo_ref IS NULL AND photo_url IS NULL;
+
+/* The loyalty tier moved from 15,000 points to 1,500, and the points earned
+   per action were divided by ten to match, so the reward takes exactly the
+   same effort. Existing installs are moved across only if they are still on
+   the old default — an operator who has chosen their own figure keeps it. */
+UPDATE app_settings SET value = '1500', updated_at = NOW()
+ WHERE key = 'points_tier' AND value = '15000';
