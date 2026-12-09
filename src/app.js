@@ -330,8 +330,6 @@ async function ensurePlace(place) {
   const hasCoords = Number.isFinite(latNum) && Number.isFinite(lngNum);
   let id = input(place.id);
   if (!id && !hasCoords && !input(place.name)) return null; // nothing usable
-  if (!id) id = hasCoords ? `geo:${latNum.toFixed(5)}:${lngNum.toFixed(5)}` : `place:${crypto.randomBytes(6).toString('hex')}`;
-  id = id.slice(0, 180);
 
   // A Google place id makes this a registered establishment rather than a bare
   // pin: it is what earns points, what lets us fetch a real photograph, and
@@ -353,6 +351,22 @@ async function ensurePlace(place) {
     throw error;
   }
   name = name.slice(0, 180);
+
+  /* The id used to be `geo:<lat>:<lng>` alone. Two different businesses at the
+     same coordinates — two shops in one building, a cafe inside a bookshop —
+     therefore produced the SAME id, and the second one posted about silently
+     overwrote the first one's name while inheriting its ratings. The id now
+     takes in the name as well, so different places stay different, while the
+     same place posted twice still lands on one row. Rows created before this
+     keep the ids they already have. */
+  if (!id) {
+    id = hasCoords
+      ? 'place:' + crypto.createHash('sha1')
+          .update(name.trim().toLowerCase() + '@' + latNum.toFixed(4) + ',' + lngNum.toFixed(4))
+          .digest('hex').slice(0, 24)
+      : 'place:' + crypto.createHash('sha1').update(name.trim().toLowerCase()).digest('hex').slice(0, 24);
+  }
+  id = id.slice(0, 180);
 
   /* One real place must be ONE row. Before this, posting about a cafe that was
      already in the catalogue created a second row with a new id, so the
@@ -395,6 +409,9 @@ async function ensurePlace(place) {
     [id, name, input(place.address) || null, hasCoords ? latNum : null, hasCoords ? lngNum : null,
      input(place.district) || null, input(place.category) || null, googleId]
   );
+  /* Go and find a photograph for it. Deliberately not awaited: a review must
+     never wait on, or fail because of, a picture lookup. */
+  setImmediate(() => { resolvePlacePhoto(id).catch(() => {}); });
   return id;
 }
 
@@ -476,6 +493,28 @@ app.get('/api/status', (_request, response) => {
         }
   });
 });
+/* Public configuration the page needs before anyone signs in.
+
+   The Google Maps browser key used to be written straight into the HTML, which
+   meant it shipped to every visitor and sat in the public repository, and
+   changing it needed a redeploy. It comes from an environment variable now.
+   GOOGLE_MAPS_BROWSER_KEY is the one to set in Railway. */
+app.get('/api/config', (_request, response) => {
+  const mapsKey = process.env.GOOGLE_MAPS_BROWSER_KEY || process.env.GOOGLE_MAPS_KEY || '';
+  response.setHeader('Cache-Control', 'no-store');
+  return ok(response, {
+    mapsKey,
+    hasMapsKey: !!mapsKey,
+    // Whether the server can look places up by itself. When this is true the
+    // app can still find and pin a place even if the browser map is broken.
+    serverPlaceSearch: true,
+    hasPlacesKey: !!PLACES_KEY,
+    googleClientId: process.env.GOOGLE_CLIENT_ID || '',
+    mapsHelp: mapsKey
+      ? null
+      : 'GOOGLE_MAPS_BROWSER_KEY is not set, so the map will not draw. Searching for and pinning a place still works: that runs on the server.'
+  });
+});
 app.get('/api/health', (_request, response) => ok(response, { status: 'healthy' }));
 app.post('/api/auth/signup', async (request, response, next) => {
   try {
@@ -520,6 +559,41 @@ app.get('/api/places/:placeId/photo', async (request, response, next) => {
       }
     }
     if (mine && !storage.get) return response.redirect(302, mine.media_url);
+
+    /* The photograph the place found for itself, already downloaded and kept
+       with the other uploads. This is what makes a place have a picture with
+       nothing configured and nobody uploading anything. */
+    if (row.photo_url && typeof storage.get === 'function') {
+      const key = storage.keyFromUrl(row.photo_url);
+      const blob = key ? await storage.get(key) : null;
+      if (blob) {
+        response.setHeader('Content-Type', blob.contentType);
+        response.setHeader('Cache-Control', 'public, max-age=86400');
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+        response.setHeader('X-Photo-Source', row.photo_source || 'external');
+        if (row.photo_attribution)
+          response.setHeader('X-Photo-Attribution', String(row.photo_attribution).replace(/[\r\n]/g, ' ').slice(0, 300));
+        return response.end(blob.buffer);
+      }
+    }
+
+    // Nothing stored yet: try once now, so the first viewer is not told "no
+    // photograph" simply because the background lookup has not run.
+    if (!row.photo_ref && !row.photo_url) {
+      await resolvePlacePhoto(row.id).catch(() => {});
+      const again = (await pool.query('SELECT photo_url, photo_source, photo_attribution FROM places WHERE id=$1', [row.id])).rows[0];
+      if (again && again.photo_url && typeof storage.get === 'function') {
+        const key = storage.keyFromUrl(again.photo_url);
+        const blob = key ? await storage.get(key) : null;
+        if (blob) {
+          response.setHeader('Content-Type', blob.contentType);
+          response.setHeader('Cache-Control', 'public, max-age=86400');
+          response.setHeader('X-Content-Type-Options', 'nosniff');
+          response.setHeader('X-Photo-Source', again.photo_source || 'external');
+          return response.end(blob.buffer);
+        }
+      }
+    }
 
     if (!PLACES_KEY) {
       response.setHeader('Cache-Control', 'public, max-age=3600');
@@ -871,6 +945,10 @@ app.get('/api/places/:placeId/photos', async (request, response, next) => {
   } catch (error) { next(error); }
 });
 
+/* One place, by id. The page used to look a place up only in a list written
+   into the HTML, so tapping a friend's review of anywhere else did nothing at
+   all — the place detail simply never opened. */
+
 /* Every rating is returned, not only the ones with words. A friend who gave
    four stars and said nothing is still the answer to "who rated this and how
    much", and the map pin needs exactly that. Circle members sort first. */
@@ -1058,6 +1136,288 @@ app.get('/api/discover', async (request, response, next) => {
 });
 
 /* ============================================================
+   A PLACE FINDS ITS OWN PHOTOGRAPH
+
+   Asked for: when a location is added, the picture should arrive by itself.
+   Two sources, in order:
+     1. Google Places, when GOOGLE_PLACES_KEY is set — the best pictures of
+        cafes, restaurants and shops;
+     2. Wikimedia Commons, which needs no key at all and covers the kind of
+        landmark that has a Wikipedia article (IIT Delhi, Hauz Khas, Sunder
+        Nursery and so on).
+   Whatever is found is downloaded once and kept with the other uploads, so it
+   is served from this app rather than hot-linked, and it keeps working if the
+   source goes away.
+
+   This never blocks the request that created the place. It never invents a
+   picture either: a place with no photograph keeps its lettered placeholder,
+   and photo_checked_at stops it being looked up over and over.
+   ============================================================ */
+const WIKI_ENDPOINT = process.env.WIKI_API_URL || 'https://en.wikipedia.org/w/api.php';
+const WIKI_AGENT = process.env.OSM_USER_AGENT || 'SocialCircle/1.0 (self-hosted community app)';
+
+async function findWikimediaPhoto(place) {
+  const lat = Number(place.latitude), lng = Number(place.longitude);
+  const params = new URLSearchParams({
+    action: 'query', format: 'json', origin: '*',
+    prop: 'pageimages', piprop: 'original|thumbnail', pithumbsize: '900', pilimit: '8'
+  });
+  // Prefer an article that matches the name; fall back to whatever article
+  // describes the spot these coordinates sit on.
+  if (place.name) { params.set('generator', 'search'); params.set('gsrsearch', place.name); params.set('gsrlimit', '5'); }
+  else if (Number.isFinite(lat) && Number.isFinite(lng)) {
+    params.set('generator', 'geosearch');
+    params.set('ggscoord', lat + '|' + lng);
+    params.set('ggsradius', '500'); params.set('ggslimit', '5');
+  } else return null;
+
+  const reply = await fetch(WIKI_ENDPOINT + '?' + params.toString(), {
+    headers: { 'User-Agent': WIKI_AGENT, 'Accept': 'application/json' },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!reply.ok) throw new Error('Wikimedia replied ' + reply.status);
+  const body = await reply.json();
+  const pages = Object.values((body.query && body.query.pages) || {});
+  const wanted = String(place.name || '').toLowerCase();
+  // Only take a picture from an article whose title really is this place.
+  const match = pages.find(page => {
+    const title = String(page.title || '').toLowerCase();
+    return (page.original || page.thumbnail) && wanted &&
+      (title === wanted || title.includes(wanted) || wanted.includes(title));
+  });
+  if (!match) return null;
+  const image = match.original || match.thumbnail;
+  if (!image || !image.source) return null;
+  return { url: image.source, source: 'wikimedia', credit: 'Wikimedia Commons \u00b7 ' + match.title };
+}
+
+async function cacheExternalPhoto(placeId, url) {
+  const reply = await fetch(url, {
+    headers: { 'User-Agent': WIKI_AGENT },
+    redirect: 'follow', signal: AbortSignal.timeout(12000)
+  });
+  if (!reply.ok) throw new Error('The image could not be downloaded (' + reply.status + ').');
+  const type = reply.headers.get('content-type') || '';
+  if (!/^image\//.test(type)) throw new Error('That address did not return an image.');
+  const buffer = Buffer.from(await reply.arrayBuffer());
+  // The storage driver sniffs the bytes, so a mislabelled file is rejected.
+  const put = await storage.put(buffer, { kind: 'image', ownerId: null, scope: 'places-auto' });
+  if (put.error) throw new Error(put.error);
+  return put.url;
+}
+
+/* Fire-and-forget. Called after a place is created; failures are logged and
+   never reach the member, because a missing picture must not fail a review. */
+async function resolvePlacePhoto(placeId) {
+  try {
+    const place = (await pool.query('SELECT * FROM places WHERE id=$1', [placeId])).rows[0];
+    if (!place) return;
+    if (place.photo_ref || place.photo_url) return;              // already has one
+    if (place.photo_checked_at) {
+      const age = Date.now() - new Date(place.photo_checked_at).getTime();
+      if (age < 7 * 24 * 60 * 60 * 1000) return;                 // asked recently
+    }
+    await pool.query('UPDATE places SET photo_checked_at = NOW() WHERE id=$1', [placeId]);
+
+    if (PLACES_KEY) {
+      try {
+        const looked = await lookupPlace(place);
+        if (looked && looked.photo_ref) {
+          await pool.query("UPDATE places SET photo_source='google' WHERE id=$1", [placeId]);
+          return;
+        }
+      } catch (error) { console.warn('Google photo lookup failed for', placeId, error.message); }
+    }
+
+    let found = null;
+    try { found = await findWikimediaPhoto(place); }
+    catch (error) { console.warn('Wikimedia lookup failed for', placeId, error.message); }
+    if (!found) return;
+
+    try {
+      const localUrl = await cacheExternalPhoto(placeId, found.url);
+      await pool.query(
+        'UPDATE places SET photo_url=$1, photo_source=$2, photo_attribution=COALESCE(photo_attribution,$3) WHERE id=$4',
+        [localUrl, found.source, found.credit, placeId]);
+    } catch (error) { console.warn('Caching the photo failed for', placeId, error.message); }
+  } catch (error) {
+    console.warn('resolvePlacePhoto failed for', placeId, error.message);
+  }
+}
+
+/* ============================================================
+   FINDING A PLACE, WITHOUT DEPENDING ON THE BROWSER MAP
+
+   The create flow used to find places only through the Google Maps script
+   running in the browser. When Google refuses that key — which is what
+   "This page can't load Google Maps correctly" means — nothing could be
+   found, so nothing could be pinned, so no review could be posted. One broken
+   key stopped the whole app.
+
+   This runs on the server and answers in three stages, best first:
+     1. places this app already knows, which needs nothing external at all;
+     2. Google Places text search, if GOOGLE_PLACES_KEY is set;
+     3. OpenStreetMap's Nominatim, which needs no key.
+   Whatever answers, the result is real places with real coordinates. If every
+   source fails the reply says so plainly rather than returning an empty list
+   that looks like "no such place".
+   ============================================================ */
+const OSM_ENDPOINT = process.env.OSM_SEARCH_URL || 'https://nominatim.openstreetmap.org/search';
+// Nominatim asks every caller to identify itself. Sending a real contact is
+// part of their usage policy, not decoration.
+const OSM_AGENT = process.env.OSM_USER_AGENT || 'SocialCircle/1.0 (self-hosted community app)';
+
+async function searchOwnCatalogue(query, limit) {
+  const rows = (await pool.query(
+    `SELECT id, name, address, district, category, latitude, longitude, google_place_id,
+            (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = places.id)::int AS total_reviews
+       FROM places
+      WHERE name ILIKE '%' || $1 || '%' OR address ILIKE '%' || $1 || '%'
+      ORDER BY (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = places.id) DESC, name ASC
+      LIMIT $2`, [query, limit])).rows;
+  return rows.map(row => ({
+    source: 'social-circle',
+    id: row.id,
+    googlePlaceId: row.google_place_id || null,
+    name: row.name,
+    address: row.address || '',
+    district: row.district || '',
+    category: row.category || '',
+    lat: row.latitude == null ? null : Number(row.latitude),
+    lng: row.longitude == null ? null : Number(row.longitude),
+    totalReviews: row.total_reviews,
+    note: row.total_reviews > 0
+      ? `Already on Social Circle \u00b7 ${row.total_reviews} ${row.total_reviews === 1 ? 'rating' : 'ratings'}`
+      : 'Already on Social Circle'
+  }));
+}
+
+async function searchGooglePlaces(query, limit) {
+  if (!PLACES_KEY) return [];
+  const url = 'https://maps.googleapis.com/maps/api/place/textsearch/json'
+    + '?query=' + encodeURIComponent(query)
+    + '&key=' + encodeURIComponent(PLACES_KEY);
+  const reply = await (await fetch(url, { signal: AbortSignal.timeout(8000) })).json();
+  if (reply.status !== 'OK' && reply.status !== 'ZERO_RESULTS') {
+    throw new Error(reply.error_message || ('Google replied ' + reply.status));
+  }
+  return (reply.results || []).slice(0, limit).map(hit => ({
+    source: 'google',
+    id: null,
+    googlePlaceId: hit.place_id || null,
+    name: hit.name,
+    address: hit.formatted_address || hit.vicinity || '',
+    district: '',
+    category: (hit.types || [])[0] ? String(hit.types[0]).replace(/_/g, ' ') : '',
+    lat: hit.geometry && hit.geometry.location ? Number(hit.geometry.location.lat) : null,
+    lng: hit.geometry && hit.geometry.location ? Number(hit.geometry.location.lng) : null,
+    note: 'Listed on Google Maps'
+  }));
+}
+
+async function searchOpenStreetMap(query, limit) {
+  const url = OSM_ENDPOINT + '?format=jsonv2&addressdetails=1&limit=' + limit
+    + '&q=' + encodeURIComponent(query);
+  const reply = await fetch(url, {
+    headers: { 'User-Agent': OSM_AGENT, 'Accept': 'application/json' },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!reply.ok) throw new Error('OpenStreetMap replied ' + reply.status);
+  const rows = await reply.json();
+  return (Array.isArray(rows) ? rows : []).map(hit => {
+    const parts = String(hit.display_name || '').split(',').map(x => x.trim());
+    const address = hit.address || {};
+    return {
+      source: 'openstreetmap',
+      id: null,
+      googlePlaceId: null,
+      name: hit.name || parts[0] || hit.display_name,
+      address: parts.slice(1, 4).join(', '),
+      district: address.state_district || address.city_district || address.county || address.city || '',
+      category: hit.type ? String(hit.type).replace(/_/g, ' ') : '',
+      lat: hit.lat == null ? null : Number(hit.lat),
+      lng: hit.lon == null ? null : Number(hit.lon),
+      note: 'From OpenStreetMap'
+    };
+  });
+}
+
+app.get('/api/places/search', async (request, response, next) => {
+  try {
+    const query = input(request.query.q);
+    if (query.length < 2) return ok(response, { results: [], message: 'Type at least two letters.' });
+    const limit = Math.min(Math.max(Number(request.query.limit) || 8, 1), 15);
+
+    const results = [];
+    const tried = [];
+    const seen = new Set();
+    const add = list => {
+      for (const item of list) {
+        if (!item.name || item.lat == null || item.lng == null) continue;
+        const key = (item.googlePlaceId || (item.name.toLowerCase() + '@' + item.lat.toFixed(4) + ',' + item.lng.toFixed(4)));
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push(item);
+      }
+    };
+
+    add(await searchOwnCatalogue(query, limit));
+    tried.push({ source: 'social-circle', ok: true });
+
+    if (results.length < limit && PLACES_KEY) {
+      try { add(await searchGooglePlaces(query, limit)); tried.push({ source: 'google', ok: true }); }
+      catch (error) { tried.push({ source: 'google', ok: false, reason: error.message }); }
+    }
+    if (results.length < limit) {
+      try { add(await searchOpenStreetMap(query, limit)); tried.push({ source: 'openstreetmap', ok: true }); }
+      catch (error) { tried.push({ source: 'openstreetmap', ok: false, reason: error.message }); }
+    }
+
+    const externalWorked = tried.some(t => t.source !== 'social-circle' && t.ok);
+    return ok(response, {
+      results: results.slice(0, limit),
+      sources: tried,
+      // When nothing came back, say which it was: no such place, or no way to
+      // look it up. They need very different answers from the person.
+      message: results.length ? null
+        : externalWorked
+          ? `Nothing found for "${query}". Try the name as it appears on the sign, or add the area.`
+          : 'No place directory could be reached just now, so only places already on Social Circle could be searched. Try again in a moment.'
+    });
+  } catch (error) { next(error); }
+});
+
+/* NOTE ON ORDER: this must stay BELOW /api/places/search. Express matches in
+   the order routes are declared, and ":placeId" happily matches the literal
+   word "search", so declaring this first silently turned every place search
+   into "No such place." */
+app.get('/api/places/:placeId', async (request, response, next) => {
+  try {
+    const row = (await pool.query(
+      `SELECT pl.*,
+              (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = pl.id)::int AS total_reviews,
+              (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = pl.id
+                AND r.user_id IN ${CIRCLE_SQL})::int AS circle_reviews,
+              (SELECT ROUND(AVG(r.rating)::numeric,1) FROM place_ratings r WHERE r.place_id = pl.id) AS avg_rating,
+              (pl.photo_ref IS NOT NULL OR pl.photo_url IS NOT NULL
+                OR EXISTS (SELECT 1 FROM place_photos ph WHERE ph.place_id = pl.id)) AS has_photo
+         FROM places pl WHERE pl.id = $2`,
+      [request.user.id, request.params.placeId])).rows[0];
+    if (!row) return fail(response, 404, 'No such place.');
+    return ok(response, { place: {
+      id: row.id, name: row.name, address: row.address || '', district: row.district || '',
+      category: row.category || '', googlePlaceId: row.google_place_id || null,
+      lat: row.latitude == null ? null : Number(row.latitude),
+      lng: row.longitude == null ? null : Number(row.longitude),
+      hasPhoto: row.has_photo, photoSource: row.photo_source || null,
+      photoAttribution: row.photo_attribution || null,
+      totalReviews: row.total_reviews, circleReviews: row.circle_reviews,
+      avgRating: row.avg_rating == null ? null : Number(row.avg_rating)
+    }});
+  } catch (error) { next(error); }
+});
+
+/* ============================================================
    THE MAP
    The map used to be drawn from a fixed list written into the page, so a
    place a friend had actually reviewed never appeared as a pin, and the pins
@@ -1075,7 +1435,7 @@ app.get('/api/map', async (request, response, next) => {
     const rows = (await pool.query(
       `SELECT pl.id, pl.name, pl.address, pl.district, pl.category,
               pl.latitude, pl.longitude, pl.google_place_id,
-              (pl.photo_ref IS NOT NULL
+              (pl.photo_ref IS NOT NULL OR pl.photo_url IS NOT NULL
                 OR EXISTS (SELECT 1 FROM place_photos ph WHERE ph.place_id = pl.id)) AS has_photo,
               COUNT(r.id)::int AS total_reviews,
               COUNT(r.id) FILTER (WHERE r.user_id IN ${CIRCLE_SQL})::int AS circle_reviews,
@@ -2712,7 +3072,7 @@ app.get('/api/admin/places/needs-name', requireAdmin, async (_request, response,
     const rows = (await pool.query(
       `SELECT places.id, places.name, places.address, places.district,
               places.latitude, places.longitude, places.google_place_id,
-              (places.photo_ref IS NOT NULL) AS has_google_photo,
+              (places.photo_ref IS NOT NULL OR places.photo_url IS NOT NULL) AS has_google_photo,
               (SELECT COUNT(*) FROM place_ratings r WHERE r.place_id = places.id)::int AS ratings,
               (SELECT COUNT(*) FROM place_photos ph WHERE ph.place_id = places.id)::int AS member_photos
          FROM places WHERE ${COORD_NAME_SQL}
@@ -2904,18 +3264,22 @@ async function bootstrapAdmin() {
    business has not agreed to would be a promise the app cannot
    keep.
    ============================================================ */
+/* Scaled to the 1,500 tier. These were ten times larger when the tier was
+   15,000; dividing both by ten keeps the reward exactly as hard to earn —
+   thirty written reviews — while using the smaller number that was asked for.
+   The operator can still change the tier in the dashboard. */
 const POINT_RULES = [
-  { key: 'review_written', label: 'Review of a listed place, with words', points: 500 },
-  { key: 'rating_only',    label: 'Rating of a listed place',             points: 100 },
-  { key: 'option_added',   label: 'Suggestion added to a plan',    points: 150 },
-  { key: 'event_posted',   label: 'Event you posted',               points: 300 },
-  { key: 'plan_created',   label: 'Plan you started',               points: 200 },
-  { key: 'plan_joined',    label: 'Plan you said yes to',           points: 75 },
-  { key: 'post_written',   label: 'Post you wrote',                 points: 50 }
+  { key: 'review_written', label: 'Review of a listed place, with words', points: 50 },
+  { key: 'rating_only',    label: 'Rating of a listed place',             points: 10 },
+  { key: 'option_added',   label: 'Suggestion added to a plan',    points: 15 },
+  { key: 'event_posted',   label: 'Event you posted',               points: 30 },
+  { key: 'plan_created',   label: 'Plan you started',               points: 20 },
+  { key: 'plan_joined',    label: 'Plan you said yes to',           points: 8 },
+  { key: 'post_written',   label: 'Post you wrote',                 points: 5 }
 ];
 /* The tier is set by the operator in the admin dashboard, globally, and read
    here. It is not a constant any more, and it is not per member. */
-const POINTS_TIER_DEFAULT = 15000;
+const POINTS_TIER_DEFAULT = 1500;
 async function pointsTier() {
   try {
     const row = (await pool.query("SELECT value FROM app_settings WHERE key='points_tier'")).rows[0];
