@@ -5,12 +5,63 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>Social Circle</title>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,600;1,9..144,500&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
-<script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyAxM-KHzmW00p9uMO-FBxFkCIk0Aa5lh-g&libraries=marker,places&loading=async" async defer></script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
-<!-- Set this to your real Google OAuth Client ID once you've created one
-     (Google Cloud Console → Credentials → OAuth client ID → Web application).
-     Leave blank and the app shows a plain note instead of a broken button. -->
-<script>window.GOOGLE_CLIENT_ID = '';</script>
+<!--
+  GOOGLE MAPS
+
+  The browser key used to be written into this line, in plain sight, which
+  meant it was served to every visitor and committed to the repository, and
+  changing it needed a redeploy. It now comes from the server, from the
+  GOOGLE_MAPS_BROWSER_KEY environment variable.
+
+  Google rejects a bad key by calling gm_authFailure, and until now nothing
+  listened for it: the map, the place search and the pin all died in silence
+  and the browser put up its own "do you own this website?" dialog. The
+  handler below catches it, says what is wrong in the app's own words, and
+  switches place search over to the server, which does not need this key.
+-->
+<script>
+  window.GOOGLE_CLIENT_ID = '';
+  window.mapsState = { loaded:false, failed:false, reason:'' };
+
+  // Google calls this itself when the key is refused.
+  window.gm_authFailure = function(){
+    window.mapsState.failed = true;
+    window.mapsState.reason = 'Google refused the Maps key for this site.';
+    if (typeof onMapsUnavailable === 'function') onMapsUnavailable();
+  };
+
+  (function loadMaps(){
+    fetch('/api/config', { credentials:'include' })
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        var d = (j && j.data) || {};
+        if (d.googleClientId) window.GOOGLE_CLIENT_ID = d.googleClientId;
+        if (!d.hasMapsKey) {
+          window.mapsState.failed = true;
+          window.mapsState.reason = d.mapsHelp || 'No Google Maps key is configured.';
+          if (typeof onMapsUnavailable === 'function') onMapsUnavailable();
+          return;
+        }
+        var tag = document.createElement('script');
+        tag.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(d.mapsKey)
+                + '&libraries=marker,places&loading=async';
+        tag.async = true; tag.defer = true;
+        tag.onload  = function(){ window.mapsState.loaded = true; };
+        tag.onerror = function(){
+          window.mapsState.failed = true;
+          window.mapsState.reason = 'The Google Maps script could not be downloaded.';
+          if (typeof onMapsUnavailable === 'function') onMapsUnavailable();
+        };
+        document.head.appendChild(tag);
+      })
+      .catch(function(){
+        window.mapsState.failed = true;
+        window.mapsState.reason = 'The app could not reach its own server to read the map settings.';
+        if (typeof onMapsUnavailable === 'function') onMapsUnavailable();
+      });
+  })();
+</script>
 <style>
 /* ===================================================================
    DESIGN TOKENS
@@ -1827,6 +1878,14 @@ html[data-theme="dark"] .tabbar .navItem.active{ color:var(--teal); }
   content:''; position:absolute; inset:0; z-index:-1; border-radius:inherit; pointer-events:none;
   background:linear-gradient(170deg, rgba(255,255,255,.3), rgba(255,255,255,0) 62%);
 }
+/* The selected chip's fill is --ink, so its label has to be --paper. In the
+   dark theme a broad rule, html[data-theme="dark"] .chip { color: var(--ink) },
+   outranked that and painted the label in the same near-white as the fill: the
+   selected chip came out as a blank white pill with no readable text. These two
+   rules carry enough weight to win in both themes. */
+.chip.active, .districtChip.active{ color:var(--paper); }
+html[data-theme="dark"] .chip.active,
+html[data-theme="dark"] .districtChip.active{ color:var(--paper); background:var(--ink); border-color:var(--ink); }
 .profileTabs button{ position:relative; }
 .profileTabs button::after{
   content:''; position:absolute; left:50%; right:50%; bottom:-1px; height:2px;
@@ -2413,6 +2472,36 @@ html[data-operator="1"] .tLeft::after{
   .adCleanFields{ grid-template-columns:1fr; }
   .adCampaignFields{ grid-template-columns:1fr 1fr; }
 }
+
+/* ---------- MAP KEY ----------
+   Three kinds of pin, and the map says which is which rather than leaving
+   people to guess why some dots are bigger. */
+.mapLegend{ display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; margin-top:10px; }
+.mapKey{ display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--ink-soft); white-space:nowrap; }
+.mapDot{ width:11px; height:11px; border-radius:50%; display:inline-block; border:1.5px solid var(--card-bg); flex:0 0 11px; }
+.mapDot-mine{ background:#0B7384; }
+.mapDot-circle{ background:#C97A1E; }
+.mapDot-cat{ background:#9AA3AD; width:8px; height:8px; flex-basis:8px; }
+.mapNote{ flex:1 1 100%; font-size:12px; color:var(--ink-faint); line-height:1.45; }
+html[data-theme="dark"] .mapDot-mine{ background:#2BB3C6; }
+html[data-theme="dark"] .mapDot-circle{ background:#DCA63B; }
+@media (max-width:420px){ .mapKey{ font-size:11.5px; } }
+
+/* ---------- WHEN THE MAP CANNOT LOAD ----------
+   A blank grey rectangle tells no one anything. This says what is wrong and
+   what to do about it, and makes clear the rest of the app still works. */
+.mapDown{ height:100%; display:flex; flex-direction:column; justify-content:center; gap:8px;
+  padding:26px 22px; text-align:left; background:var(--surface-sunken); border-radius:inherit; }
+.mapDownLead{ font-size:16px; font-weight:700; letter-spacing:-0.012em; color:var(--ink); margin:0; }
+.mapDown p{ font-size:13px; color:var(--ink-soft); line-height:1.5; margin:0; max-width:52ch; }
+.mapDownHint{ font-size:12.5px !important; color:var(--ink-faint) !important; }
+.mapDown code{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px;
+  background:var(--card-bg); padding:2px 5px; border-radius:5px; }
+.mapsFallbackNote{ font-size:12.5px; color:var(--ink-faint); line-height:1.5; margin:8px 0 0; }
+
+/* The source line under each search result: whether it is already on Social
+   Circle (and how many ratings it has), from Google, or from OpenStreetMap. */
+.placeResultNote{ display:block; font-size:11.5px; color:var(--ink-faint); margin-top:2px; }
 </style>
 </head>
 <body>
@@ -2618,6 +2707,7 @@ html[data-operator="1"] .tLeft::after{
       <div class="mapTop">
         <div class="districtScroll" id="districtScroll"></div>
         <div class="chipRow" id="mapLayerChips" style="margin-bottom:0;"></div>
+        <div class="mapLegend" id="mapLegend"></div>
       </div>
       <div id="googleMap"></div>
       <div class="mapLegend" id="mapLegend">
@@ -3933,7 +4023,7 @@ const SCREEN_LOADERS = {
   circle:    () => loadCircleFromServer(),
   requests:  () => loadCircleFromServer(),
   messages:  () => loadConversations(),
-  map:       () => loadFriendLocations(),
+  map:       () => { loadFriendLocations(); loadMapData(true); },
   wrapped:   () => loadWrapped(),
   admin:     () => loadAdmin(),
   profile:   () => loadPoints()
@@ -3989,7 +4079,7 @@ function renderFeed(){
     card.innerHTML=`
       <div class="feedKicker"><span class="dot" style="background:${f.color}"></span>${f.kicker}</div>
       <h3 ${f.place?`data-place="${f.place}"`:''}>${f.title}</h3><p>${f.body}</p>
-      ${(f.place||f.eventId)?`<div class="feedMeta"><button class="pillBtn ${isSaved?'saved':''}" data-kind="${f.place?'place':'event'}" data-id="${f.place||f.eventId}">${isSaved?'Saved':'Save'}</button>${f.place?`<button class="pillBtn" data-openplace="${f.place}">View place</button>`:''}<button class="pillBtn" data-goto="map">View on map</button></div>`:''}
+      ${(f.place||f.eventId)?`<div class="feedMeta"><button class="pillBtn ${isSaved?'saved':''}" data-kind="${f.place?'place':'event'}" data-id="${f.place||f.eventId}">${isSaved?'Saved':'Save'}</button>${f.place?`<button class="pillBtn" data-openplace="${f.place}">View place</button>`:''}<button class="pillBtn" ${f.place?`data-mapplace="${escAttr(f.place)}"`:'data-goto="map"'}>View on map</button></div>`:''}
     `;
     list.appendChild(card);
   });
@@ -4005,6 +4095,7 @@ function renderFeed(){
     };
   });
   list.querySelectorAll('.pillBtn[data-goto]').forEach(btn=>btn.onclick=()=>switchScreen(btn.dataset.goto));
+  list.querySelectorAll('.pillBtn[data-mapplace]').forEach(btn=>btn.onclick=()=>showPlaceOnMap(btn.dataset.mapplace));
 }
 renderFeed();
 
@@ -4196,9 +4287,42 @@ renderStack();
 ========================================================= */
 let gMarkers=[];
 let friendLocations=[]; // accepted friends currently sharing live location (from /api/locations)
+/* Called when the Maps script is refused, missing or unreachable. The app
+   says so once, plainly, and carries on: the parts that do not need Google
+   keep working, and finding a place falls back to the server. */
+var mapsWarningShown = false;
+function onMapsUnavailable(){
+  const why = (window.mapsState && window.mapsState.reason) || 'Google Maps is unavailable.';
+  document.querySelectorAll('[data-maps-fallback]').forEach(el=>{
+    el.hidden = false;
+    el.textContent = why + ' The map cannot draw, but you can still search for a place and post about it \u2014 that runs on the server.';
+  });
+  const canvas = document.getElementById('googleMap');
+  if(canvas && !canvas.querySelector('.mapDown')){
+    canvas.innerHTML = `<div class="mapDown"><p class="mapDownLead">The map cannot be drawn.</p>
+      <p>${escHtml(why)}</p>
+      <p class="mapDownHint">Set <code>GOOGLE_MAPS_BROWSER_KEY</code> in Railway, and in the Google Cloud console make sure billing is on, that the Maps JavaScript API and Places API are enabled, and that this site is allowed under the key's website restrictions.</p></div>`;
+  }
+  if(!mapsWarningShown){ mapsWarningShown = true; if(typeof toast==='function') toast('The map is unavailable \u2014 place search still works'); }
+  // Everything else on the map screen still has something to show.
+  if(typeof renderMapLegend === 'function') renderMapLegend();
+}
+
+var mapInitTries = 0;
 function initMap(){
   if(window._gmap) return;
-  if(typeof google === 'undefined' || !google.maps){ setTimeout(initMap, 300); return; }
+  if(window.mapsState && window.mapsState.failed) return onMapsUnavailable();
+  if(typeof google === 'undefined' || !google.maps){
+    // This used to retry every 300ms for ever, so a refused key meant a silent
+    // loop and no message at all. Roughly 15 seconds, then say so.
+    if(++mapInitTries > 50){
+      window.mapsState = window.mapsState || {};
+      window.mapsState.failed = true;
+      if(!window.mapsState.reason) window.mapsState.reason = 'Google Maps did not finish loading.';
+      return onMapsUnavailable();
+    }
+    setTimeout(initMap, 300); return;
+  }
   const map = new google.maps.Map(document.getElementById('googleMap'), {
     center:{lat:28.58,lng:77.19}, zoom:12, disableDefaultUI:true, zoomControl:true,
     zoomControlOptions:{position:google.maps.ControlPosition.RIGHT_BOTTOM},
@@ -4220,59 +4344,182 @@ function initMap(){
       state.activeDistrict=d.id;
       document.querySelectorAll('.districtChip').forEach(c=>c.classList.remove('active')); chip.classList.add('active');
       map.panTo({lat:d.lat,lng:d.lng}); map.setZoom(14.5);
-      renderMapMarkers();
+      loadMapData(true);
       openSheet(`<div class="feedKicker"><span class="dot" style="background:${d.color}"></span>DISTRICT</div><h3>${d.name}</h3><p style="color:var(--ink-soft);font-size:13.5px;margin-top:6px;">${d.desc}</p>`);
     };
     dScroll.appendChild(chip);
   });
 
   const layerChips=document.getElementById('mapLayerChips');
-  [['all','All'],['places','Places'],['events','Events'],['friends','Friends']].forEach(([key,label])=>{
+  // "My circle" means the places your circle has actually rated, which is what
+  // people open this map for. It used to mean live location sharing only, so
+  // choosing it showed almost nothing.
+  [['all','All'],['circle','My circle'],['places','Places'],['events','Events']].forEach(([key,label])=>{
     const chip=document.createElement('button'); chip.className='chip'+(key==='all'?' active':''); chip.textContent=label;
     chip.onclick=()=>{state.mapLayer=key; document.querySelectorAll('#mapLayerChips .chip').forEach(c=>c.classList.remove('active')); chip.classList.add('active'); renderMapMarkers();};
     layerChips.appendChild(chip);
   });
 }
+/* The map is drawn from the places table, through /api/map. It used to be
+   drawn from a fixed array written into this page, so a place a friend had
+   really been to and rated never appeared as a pin at all, and the pins that
+   did appear had nothing to do with the circle. mapPlaces is what the server
+   returned; `places` below it stays only as the offline fallback. */
+var mapPlaces = null, mapEvents = null, mapNote = null, mapCounts = null;
+
+async function loadMapData(force){
+  const r = await apiCallRaw('/api/map' + (state.activeDistrict ? '?district=' + encodeURIComponent(state.activeDistrict) : ''),
+    { method:'GET', fresh:!!force });
+  if(r.reachable && r.json && r.json.success){
+    mapPlaces = r.json.data.places || [];
+    mapEvents = r.json.data.events || [];
+    mapCounts = r.json.data.counts || null;
+    mapNote   = r.json.data.note || null;
+  }
+  renderMapMarkers();
+  renderMapLegend();
+}
+
+function renderMapLegend(){
+  const box = document.getElementById('mapLegend');
+  if(!box) return;
+  if(!mapCounts){ box.innerHTML = ''; return; }
+  box.innerHTML = `
+    <span class="mapKey"><i class="mapDot mapDot-mine"></i>Rated by you (${mapCounts.mine})</span>
+    <span class="mapKey"><i class="mapDot mapDot-circle"></i>Rated by your circle (${mapCounts.circle})</span>
+    <span class="mapKey"><i class="mapDot mapDot-cat"></i>Not rated yet (${Math.max(0, mapCounts.total - mapCounts.mine - mapCounts.circle)})</span>
+    ${mapNote ? `<span class="mapNote">${escHtml(mapNote)}</span>` : ''}`;
+}
+
+/* Open a place ON THE APP'S OWN MAP.
+   "View on map" used to call switchScreen('map') and stop there: it changed
+   screen and left you looking at the whole city, with the place you tapped
+   nowhere in particular. This finds the place, moves the map to it and opens
+   its pin. If the map cannot draw at all — a refused Google key — the place's
+   own panel is still opened, so the tap is never a dead end. */
+async function showPlaceOnMap(id, fallback){
+  if(!id && !fallback) return;
+  switchScreen('map');
+  if(!Array.isArray(mapPlaces)) await loadMapData(true);
+  let p = (mapPlaces||[]).find(x=>String(x.id)===String(id));
+  // A place reviewed a moment ago will not be in the copy of the map data
+  // this screen loaded earlier, and refusing to open it would be wrong. Ask
+  // the server once more before giving up.
+  if(!p){ await loadMapData(true); p = (mapPlaces||[]).find(x=>String(x.id)===String(id)); }
+  if(!p && fallback) p = Object.assign({ pin:'catalogue', circle_reviews:0, my_reviews:0 }, fallback);
+  if(!p) p = knownPlace(id);
+  if(!p){
+    // Last resort: ask for the place itself. Only then is it really unknown.
+    const r = await apiCallRaw('/api/places/' + encodeURIComponent(id), { method:'GET' });
+    if(r.reachable && r.json && r.json.success){
+      const d = r.json.data.place;
+      p = { id:d.id, name:d.name, district:d.district, category:d.category,
+            address:d.address, latitude:d.lat, longitude:d.lng, pin:'catalogue' };
+    }
+  }
+  if(!p){ toast('That place could not be opened'); return; }
+
+  const lat = Number(p.latitude != null ? p.latitude : p.lat);
+  const lng = Number(p.longitude != null ? p.longitude : p.lng);
+  const style = MAP_PIN_STYLE[p.pin] || MAP_PIN_STYLE.catalogue;
+
+  if(window._gmap && Number.isFinite(lat) && Number.isFinite(lng)){
+    window._gmap.panTo({lat,lng});
+    window._gmap.setZoom(16);
+  } else if(window.mapsState && window.mapsState.failed){
+    toast('The map cannot be drawn, so here are the details');
+  }
+  setTimeout(()=>{
+    openSheet(placeSheetHtml({
+      id:p.id, name:p.name, district:p.district, category:p.category,
+      address:p.address, lat, lng, color:style.fill
+    }));
+  }, window._gmap ? 220 : 0);
+  track('place_opened', { id:p.id, from:'map' });
+}
+
+const MAP_PIN_STYLE = {
+  mine:      { fill:'#0B7384', scale:11, stroke:'#fff', weight:3 },
+  circle:    { fill:'#C97A1E', scale:11, stroke:'#fff', weight:3 },
+  catalogue: { fill:'#9AA3AD', scale:6,  stroke:'#fff', weight:1.5 }
+};
+
 function renderMapMarkers(){
   if(!window._gmap) return;
   gMarkers.forEach(m=>m.setMap(null));
   gMarkers=[];
-  const showPlaces = state.mapLayer==='all'||state.mapLayer==='places'||state.mapLayer==='friends';
-  const showEvents = state.mapLayer==='all'||state.mapLayer==='events';
+  const layer = state.mapLayer;
+  const showEvents = layer==='all'||layer==='events';
+  const showPlaces = layer==='all'||layer==='places'||layer==='circle';
+
+  // Real rows when the backend answered; the built-in list only when offline.
+  const source = Array.isArray(mapPlaces) ? mapPlaces : places.map(p=>({
+    id:p.id, name:p.name, district:p.district, category:p.category,
+    latitude:p.lat, longitude:p.lng, address:p.address,
+    pin:'catalogue', circle_reviews:0, my_reviews:0, total_reviews:0,
+    avg_rating:null, circle_rating:null, circle_names:[]
+  }));
+
   if(showPlaces){
-    places.filter(p=> !state.activeDistrict || p.district===state.activeDistrict).forEach(p=>{
-      const marker = new google.maps.Marker({
-        position:{lat:p.lat,lng:p.lng}, map:window._gmap, title:p.name,
-        icon:{ path:google.maps.SymbolPath.CIRCLE, scale:9, fillColor:p.color, fillOpacity:1, strokeColor:'#fff', strokeWeight:2 }
+    source
+      .filter(p=> !state.activeDistrict || p.district===state.activeDistrict)
+      .filter(p=> layer!=='circle' || p.pin==='circle' || p.pin==='mine')
+      .forEach(p=>{
+        const lat = Number(p.latitude), lng = Number(p.longitude);
+        if(!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+        const style = MAP_PIN_STYLE[p.pin] || MAP_PIN_STYLE.catalogue;
+        const who = (p.circle_names||[]).slice(0,3).join(', ');
+        const marker = new google.maps.Marker({
+          position:{lat,lng}, map:window._gmap,
+          title: p.name + (p.pin==='mine' ? ' — you rated this'
+                : who ? ' — rated by ' + who : ''),
+          zIndex: p.pin==='catalogue' ? 1 : 3,
+          label: p.circle_reviews > 0
+            ? { text:String(p.circle_reviews), color:'#fff', fontSize:'11px', fontWeight:'700' }
+            : undefined,
+          icon:{ path:google.maps.SymbolPath.CIRCLE, scale:style.scale,
+                 fillColor:style.fill, fillOpacity:1, strokeColor:style.stroke, strokeWeight:style.weight }
+        });
+        marker.addListener('click', ()=>{
+          openSheet(placeSheetHtml({
+            id:p.id, name:p.name, district:p.district, category:p.category,
+            address:p.address, lat, lng, color:style.fill
+          }));
+          track('place_opened',{id:p.id});
+        });
+        gMarkers.push(marker);
       });
-      marker.addListener('click', ()=>{ openSheet(placeSheetHtml(p)); track('place_opened',{id:p.id}); });
-      gMarkers.push(marker);
-    });
   }
+
   if(showEvents){
-    events.filter(e=> !state.activeDistrict || e.district===state.activeDistrict).forEach(e=>{
+    const evSource = Array.isArray(mapEvents) ? mapEvents : events;
+    evSource.filter(e=> !state.activeDistrict || e.district===state.activeDistrict).forEach(e=>{
+      const lat = Number(e.latitude != null ? e.latitude : e.lat);
+      const lng = Number(e.longitude != null ? e.longitude : e.lng);
+      if(!Number.isFinite(lat) || !Number.isFinite(lng)) return;
       const marker = new google.maps.Marker({
-        position:{lat:e.lat,lng:e.lng}, map:window._gmap, title:e.title,
+        position:{lat,lng}, map:window._gmap, title:e.title, zIndex:2,
         icon:{ path:'M -7,-7 7,-7 7,7 -7,7 z', scale:1, fillColor:'#54677C', fillOpacity:1, strokeColor:'#fff', strokeWeight:2 }
       });
       marker.addListener('click', ()=>openSheet(eventSheetHtml(e)));
       gMarkers.push(marker);
     });
   }
+
   // Live locations of accepted friends who have sharing switched on. These come
   // only from /api/locations, which the backend already filters to your accepted
   // connections who opted in — never a hardcoded coordinate.
-  const showFriends = state.mapLayer==='all'||state.mapLayer==='friends';
+  const showFriends = layer==='all'||layer==='circle';
   if(showFriends && Array.isArray(friendLocations)){
     friendLocations.forEach(fl=>{
       const lat=Number(fl.latitude), lng=Number(fl.longitude);
       if(!Number.isFinite(lat)||!Number.isFinite(lng)) return;
       const label=(fl.display_name||fl.username||'Friend');
       const marker = new google.maps.Marker({
-        position:{lat,lng}, map:window._gmap, title:label+' (live)',
+        position:{lat,lng}, map:window._gmap, title:label+' (live)', zIndex:4,
         icon:{ path:google.maps.SymbolPath.CIRCLE, scale:8, fillColor:'#E15A42', fillOpacity:1, strokeColor:'#fff', strokeWeight:3 }
       });
-      marker.addListener('click', ()=>openSheet(`<div class="feedKicker"><span class="dot" style="background:#E15A42"></span>LIVE LOCATION</div><h3>${escHtml(label)}</h3><p style="color:var(--ink-soft);font-size:13px;margin-top:6px;">Sharing live · updated ${fl.updated_at?new Date(fl.updated_at).toLocaleTimeString():'recently'}</p><div class="feedMeta"><button class="pillBtn" onclick="window.open('https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}','_blank')">Directions</button></div>`));
+      marker.addListener('click', ()=>openSheet(`<div class="feedKicker"><span class="dot" style="background:#E15A42"></span>LIVE LOCATION</div><h3>${escHtml(label)}</h3><p style="color:var(--ink-soft);font-size:13px;margin-top:6px;">Sharing live \u00b7 updated ${fl.updated_at?new Date(fl.updated_at).toLocaleTimeString():'recently'}</p><div class="feedMeta"><button class="pillBtn" onclick="window.open('https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}','_blank')">Directions</button></div>`));
       gMarkers.push(marker);
     });
   }
@@ -4433,10 +4680,41 @@ document.getElementById('mapSheetClose').onclick=()=>document.getElementById('ma
 /* =========================================================
    PLACE DETAIL
 ========================================================= */
-function openPlace(id){
+/* Places the app knows about, by id, from whatever source answered. The page
+   used to look only in the fixed `places` array, so tapping a friend's review
+   of anywhere outside those twenty entries did nothing whatsoever. */
+var placeCache = {};
+function knownPlace(id){
+  return placeCache[id]
+    || (places||[]).find(x=>String(x.id)===String(id))
+    || ((mapPlaces||[]).find(x=>String(x.id)===String(id)) && (()=>{
+         const m = mapPlaces.find(x=>String(x.id)===String(id));
+         return { id:m.id, name:m.name, district:m.district, category:m.category,
+                  address:m.address, lat:Number(m.latitude), lng:Number(m.longitude), color:'#54677C' };
+       })())
+    || null;
+}
+async function openPlace(id){
+  if(!id) return;
   state.activePlace=id;
-  renderPlaceDetail(id);
   switchScreen('place');
+  const body = document.getElementById('placeDetailBody');
+  let p = knownPlace(id);
+  if(!p){
+    if(body) body.innerHTML = '<p class="screenSub">Loading this place\u2026</p>';
+    const r = await apiCallRaw('/api/places/' + encodeURIComponent(id), { method:'GET' });
+    if(r.reachable && r.json && r.json.success){
+      const d = r.json.data.place;
+      p = placeCache[id] = { id:d.id, name:d.name, district:d.district, category:d.category,
+                             address:d.address, lat:d.lat, lng:d.lng,
+                             googlePlaceId:d.googlePlaceId, color:'#54677C' };
+    } else {
+      if(body) body.innerHTML = '<div class="emptyState"><p class="lead">That place could not be loaded.</p>'
+        + '<p>' + escHtml((r.json && r.json.message) || 'It may have been removed.') + '</p></div>';
+      return;
+    }
+  }
+  renderPlaceDetail(id);
   // Real reviews for this place, split into circle vs everyone else.
   loadPlaceReviews(id);
   track('place_opened',{id});
@@ -4448,7 +4726,7 @@ async function sharePlace(id){
   track('place_shared',{id});
 }
 function renderPlaceDetail(id){
-  const p=places.find(x=>x.id===id); if(!p) return;
+  const p=knownPlace(id); if(!p) return;
   const isSaved=state.savedPlaces.has(id);
   const dist=districts.find(d=>d.id===p.district);
   const relatedPosts = feed.filter(f=>f.place===id);
@@ -4464,7 +4742,7 @@ function renderPlaceDetail(id){
       <button class="pillBtn" onclick="openCreate('${p.id}')">Post an experience</button>
       <button class="pillBtn" onclick="addPlacePhoto('${escAttr(p.id)}')">Add a photo</button>
       <button class="pillBtn" onclick="sharePlace('${p.id}')">Share</button>
-      <button class="pillBtn" onclick="switchScreen('map'); setTimeout(()=>openSheet(placeSheetHtml(places.find(x=>x.id==='${p.id}'))),80)">View on map</button>
+      <button class="pillBtn" onclick="showPlaceOnMap('${escAttr(p.id)}')">View on map</button>
     </div>
     <h3 style="font-size:15px; margin:22px 0 6px;">Reviews from your circle</h3>
     <div id="placeCircleReviews"><p class="screenSub" style="margin-top:-4px;">Loading reviews...</p></div>
@@ -7276,7 +7554,7 @@ function renderAdRunning(box){
 }
 
 function renderAdSettings(box){
-  const tier = Number((adOverview.settings||{}).points_tier || 15000);
+  const tier = Number((adOverview.settings||{}).points_tier || 1500);
   box.innerHTML = `
     <section class="homeSection">
       <div class="homeSectionHead"><h3>Points</h3></div>
@@ -8528,6 +8806,9 @@ function updateCreateReady(){
 function showPlaceChoices(list, emptyMessage){
   const results = document.getElementById('placeResults');
   if(!results) return;
+  // The "finding your location" line has done its job once there is a list.
+  const hint = document.getElementById('postLocNote');
+  if(hint) hint.hidden = true;
   if(!list.length){
     results.hidden = false;
     results.innerHTML = `<p class="createHint" style="padding:10px 2px;">${escHtml(emptyMessage)}</p>`;
@@ -8537,7 +8818,8 @@ function showPlaceChoices(list, emptyMessage){
   results.innerHTML = list.map((p,i)=>`
     <button class="placeResult" data-i="${i}">
       <span class="placeResultName">${escHtml(p.name)}</span>
-      <span class="placeResultWhere">${escHtml(p.address || '')}</span>
+      <span class="placeResultWhere">${escHtml(p.address || p.district || '')}</span>
+      ${p.note?`<span class="placeResultNote">${escHtml(p.note)}</span>`:''}
     </button>`).join('');
   results.querySelectorAll('[data-i]').forEach(b=>{
     b.onclick = ()=> setChosenPlace(list[Number(b.dataset.i)]);
@@ -8585,29 +8867,44 @@ async function initPostPinMap(){
   } else {
     window._postPinMap.panTo(center);
   }
-  if(!postAutocomplete && google.maps.places){
-    const input = document.getElementById('postPlaceSearch');
-    postAutocomplete = new google.maps.places.Autocomplete(input, {
-      fields:['place_id','name','formatted_address','geometry'],
-      types:['establishment']
-    });
-    if(window._postPinMap) postAutocomplete.bindTo('bounds', window._postPinMap);
-    const circle = new google.maps.Circle({center, radius:20000});
-    postAutocomplete.setBounds(circle.getBounds());
-    postAutocomplete.addListener('place_changed', ()=>{
-      const place = postAutocomplete.getPlace();
-      if(!place || !place.place_id || !place.geometry) return;
-      setChosenPlace({
-        id:null,
-        googlePlaceId: place.place_id,
-        name: place.name || place.formatted_address,
-        address: place.formatted_address || '',
-        lat: place.geometry.location.lat(),
-        lng: place.geometry.location.lng(),
-        color:'#0B7384'
-      });
-    });
-  }
+  /* The Google Places Autocomplete widget used to live here. It has been
+     removed on purpose: it only works when the browser Maps key is accepted,
+     and when Google refused that key the search box did nothing at all, so no
+     place could be chosen and no review could be posted. Typing now goes to
+     the server (see wirePlaceSearch), which answers from this app's own
+     places, from Google if a server key is set, and from OpenStreetMap
+     otherwise. One path, and it does not depend on the browser map. */
+}
+
+/* Typed place search. Debounced, and it ignores a reply that arrives after a
+   newer one was sent, so the list always matches what is in the box. */
+var placeSearchTimer = null, placeSearchToken = 0;
+function wirePlaceSearch(){
+  const input = document.getElementById('postPlaceSearch');
+  if(!input || input._wiredSearch) return;
+  input._wiredSearch = true;
+  const run = async ()=>{
+    const q = input.value.trim();
+    const results = document.getElementById('placeResults');
+    if(q.length < 2){ if(results){ results.hidden = true; results.innerHTML=''; } return; }
+    const token = ++placeSearchToken;
+    if(results){ results.hidden = false; results.innerHTML = '<p class="createHint" style="padding:10px 2px;">Searching\u2026</p>'; }
+    const r = await apiCallRaw('/api/places/search?q=' + encodeURIComponent(q), { method:'GET' });
+    if(token !== placeSearchToken) return;           // a newer keystroke won
+    if(!(r.reachable && r.json && r.json.success)){
+      showPlaceChoices([], 'The search could not be reached. Check your connection and try again.');
+      return;
+    }
+    const list = (r.json.data.results || []).map(p=>({
+      id: p.id || null, googlePlaceId: p.googlePlaceId || null,
+      name: p.name, address: p.address || '', district: p.district || '',
+      category: p.category || '', lat: p.lat, lng: p.lng, note: p.note || '', color:'#0B7384'
+    }));
+    showPlaceChoices(list, r.json.data.message || `Nothing found for "${q}".`);
+  };
+  input.addEventListener('input', ()=>{ clearTimeout(placeSearchTimer); placeSearchTimer = setTimeout(run, 280); });
+  input.addEventListener('focus', ()=>{ if(input.value.trim().length >= 2) run(); });
+  input.addEventListener('keydown', e=>{ if(e.key === 'Enter'){ e.preventDefault(); clearTimeout(placeSearchTimer); run(); } });
 }
 function openCreate(placeId){
   buildPostForm();
@@ -8619,17 +8916,23 @@ function openCreate(placeId){
   buildPostForm();
   clearChosenPlace();
   if(placeId){
-    const p=places.find(x=>x.id===placeId);
-    if(p) setChosenPlace({id:p.id, googlePlaceId:p.google_place_id||null, name:p.name,
+    const p=knownPlace(placeId);
+    if(p) setChosenPlace({id:p.id, googlePlaceId:p.googlePlaceId||p.google_place_id||null, name:p.name,
                           address:p.address||'', lat:p.lat, lng:p.lng, color:p.color});
   } else if(searchInput){ searchInput.value=''; }
   updateCreateReady();
   createOverlay.classList.add('show');
+  // The search is wired first and never waits for the map: if Google is
+  // unavailable the box must still work, which is the whole point.
+  wirePlaceSearch();
+  if(!postChosenPlace && searchInput) searchInput.focus();
   setTimeout(async()=>{
-    await initPostPinMap();
-    if(window._postPinMap) google.maps.event.trigger(window._postPinMap,'resize');
+    try{
+      await initPostPinMap();
+      if(window._postPinMap && typeof google !== 'undefined' && google.maps)
+        google.maps.event.trigger(window._postPinMap,'resize');
+    }catch(e){ /* the map is optional; the form is not */ }
     if(postChosenPlace) setChosenPlace(postChosenPlace);
-    if(!postChosenPlace && searchInput) searchInput.focus();
   }, 60);
 }
 createOverlay.addEventListener('click', e=>{ if(e.target===createOverlay) createOverlay.classList.remove('show'); });
